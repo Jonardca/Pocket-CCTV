@@ -3,7 +3,7 @@ name: Build Pocket CCTV APK
 on:
   workflow_dispatch:
   push:
-    branches: ["main"]
+    branches: ["main", "test-server-integration"]
 
 jobs:
   build:
@@ -53,6 +53,6 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v5
         with:
-          name: PocketCCTV-debug-APK
+          name: PocketCCTV-${{ github.ref_name }}-debug-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
