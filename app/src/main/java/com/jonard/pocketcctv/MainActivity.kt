@@ -64,10 +64,19 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var cameraExecutor: java.util.concurrent.ExecutorService
 
+    private lateinit var serverStatusText: TextView
+    private lateinit var serverPinText: TextView
+    private lateinit var serverButton: Button
+    private lateinit var monitorButton: Button
+
+    private var cctvServer: CctvHttpServer? = null
+    private var serverPin = ""
+
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
     private var camera: Camera? = null
     private var cameraProvider: ProcessCameraProvider? = null
+    private var cameraPreview: Preview? = null
 
     @Volatile
     private var armed = false
@@ -172,6 +181,8 @@ class MainActivity : AppCompatActivity() {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         }
 
+        cameraPreview?.setSurfaceProvider(previewView.surfaceProvider)
+
         root.addView(
             previewView,
             LinearLayout.LayoutParams(
@@ -268,7 +279,104 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(videosButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(48))
 
+        monitorButton = Button(this).apply {
+            text = "HIDE MONITOR"
+            setOnClickListener {
+                val hidden = previewView.visibility == View.VISIBLE
+                previewView.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+                text = if (hidden) "SHOW MONITOR" else "HIDE MONITOR"
+            }
+        }
+        root.addView(monitorButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(46))
+
+        val currentServer = cctvServer
+        val currentIp = currentServer?.localIpAddress()
+
+        serverStatusText = createLabel(
+            if (currentServer != null) {
+                "SERVER: RUNNING • $currentIp:${CctvHttpServer.PORT}"
+            } else {
+                "SERVER: STOPPED"
+            }
+        )
+        root.addView(serverStatusText, LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
+
+        serverPinText = createLabel(
+            if (currentServer != null) "Viewer PIN: $serverPin"
+            else "Server PIN: Not generated"
+        )
+        root.addView(serverPinText, LinearLayout.LayoutParams.MATCH_PARENT, dp(30))
+
+        serverButton = Button(this).apply {
+            text = if (currentServer != null) "STOP SERVER" else "START SERVER"
+            setOnClickListener { toggleServer() }
+        }
+        root.addView(serverButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(48))
+
         setContentView(root)
+    }
+
+    private fun toggleServer() {
+        if (cctvServer != null) {
+            stopCctvServer()
+            return
+        }
+
+        try {
+            serverPin = String.format(
+                Locale.US,
+                "%06d",
+                java.security.SecureRandom().nextInt(1_000_000)
+            )
+
+            val newServer = CctvHttpServer(
+                applicationContext,
+                recordingsDir,
+                serverPin
+            )
+
+            newServer.start(5000, false)
+            cctvServer = newServer
+
+            val ip = newServer.localIpAddress()
+
+            serverStatusText.text = "SERVER: RUNNING • $ip:${CctvHttpServer.PORT}"
+            serverPinText.text = "Viewer PIN: $serverPin"
+            serverButton.text = "STOP SERVER"
+
+            Toast.makeText(
+                this,
+                "Server started: http://$ip:${CctvHttpServer.PORT}",
+                Toast.LENGTH_LONG
+            ).show()
+
+            updateServerState()
+
+        } catch (error: Exception) {
+            cctvServer = null
+            serverStatusText.text = "SERVER ERROR: ${error.localizedMessage}"
+            serverButton.text = "START SERVER"
+        }
+    }
+
+    private fun stopCctvServer() {
+        try {
+            cctvServer?.clearSessions()
+            cctvServer?.stop()
+        } catch (_: Exception) {
+        }
+
+        cctvServer = null
+        serverStatusText.text = "SERVER: STOPPED"
+        serverPinText.text = "Server PIN: Not active"
+        serverButton.text = "START SERVER"
+    }
+
+    private fun updateServerState() {
+        cctvServer?.updateStatus(
+            activeRecording != null,
+            armed
+        )
     }
 
     private fun createLabel(value: String): TextView {
@@ -299,6 +407,8 @@ class MainActivity : AppCompatActivity() {
                     .also {
                         it.setSurfaceProvider(previewView.surfaceProvider)
                     }
+
+                cameraPreview = preview
 
                 val recorder = Recorder.Builder()
                     .setQualitySelector(
@@ -493,6 +603,7 @@ class MainActivity : AppCompatActivity() {
         if (camera == null || videoCapture == null) return
 
         armed = !armed
+        updateServerState()
 
         if (armed) {
             previousFrame = null
@@ -605,6 +716,7 @@ class MainActivity : AppCompatActivity() {
         if (!armed) return
 
         lastMotionTime = System.currentTimeMillis()
+        updateServerState()
 
         if (activeRecording == null) {
             startMotionRecording()
@@ -639,10 +751,12 @@ class MainActivity : AppCompatActivity() {
                         is VideoRecordEvent.Start -> {
                             statusText.text =
                                 "● MOTION DETECTED • RECORDING"
+                            updateServerState()
                         }
 
                         is VideoRecordEvent.Finalize -> {
                             activeRecording = null
+                            updateServerState()
 
                             if (event.hasError()) {
                                 outputFile.delete()
@@ -836,6 +950,7 @@ class MainActivity : AppCompatActivity() {
         armed = false
         handler.removeCallbacks(stopRecordingRunnable)
         activeRecording?.stop()
+        stopCctvServer()
         cameraExecutor.shutdown()
         super.onDestroy()
     }
