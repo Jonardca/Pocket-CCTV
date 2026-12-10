@@ -2,12 +2,48 @@ package com.jonard.pocketcctv
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.os.Binder
 import android.os.Build
 import android.content.Intent
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.YuvImage
+import android.media.MediaScannerConnection
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.MeteringPointFactory
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FileOutputOptions
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
+import androidx.core.content.ContextCompat
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class CctvService : LifecycleService() {
 
@@ -17,6 +53,53 @@ class CctvService : LifecycleService() {
 
     private val localBinder = LocalBinder()
 
+    var onServiceStopped: (() -> Unit)? = null
+
+    // CameraX resources owned by this foreground service.
+    private lateinit var cameraExecutor: ExecutorService
+    private val handler = Handler(Looper.getMainLooper())
+
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var camera: Camera? = null
+    private var cameraPreview: Preview? = null
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var activeRecording: Recording? = null
+    private var stopAfterRecordingFinalizes = false
+    private var serviceStopFinished = false
+
+    // Local CCTV server and live-view state.
+    @Volatile
+    private var cctvServer: CctvHttpServer? = null
+
+    @Volatile
+    private var lastLiveFrameTime = 0L
+
+    private var serverPin = ""
+
+    // Motion detection state.
+    @Volatile
+    private var lastMotionTime = 0L
+
+    @Volatile
+    private var motionHits = 0
+
+    @Volatile
+    private var previousFrame: IntArray? = null
+
+    private val recordingsDir: File
+        get() = File(
+            Environment.getExternalStoragePublicDirectory(
+                Environment.DIRECTORY_MOVIES
+            ),
+            "CCTV"
+        )
+
+    private var manualFocusSupported = false
+    private var maxFocusDistance = 0f
+    private var manualFocusEnabled = false
+    private var maxZoom = 1f
+
+
     @Volatile
     var isArmed = false
         private set
@@ -25,6 +108,24 @@ class CctvService : LifecycleService() {
     var isRecording = false
         private set
 
+    @Volatile
+    var statusMessage = "Camera service ready"
+        private set
+
+    private val stopRecordingRunnable = object : Runnable {
+        override fun run() {
+            if (!isArmed || activeRecording == null) return
+
+            val elapsed = System.currentTimeMillis() - lastMotionTime
+
+            if (elapsed >= STOP_DELAY_MS) {
+                stopMotionRecording()
+            } else {
+                handler.postDelayed(this, 500L)
+            }
+        }
+    }
+
     override fun onBind(intent: Intent): android.os.IBinder {
         super.onBind(intent)
         return localBinder
@@ -32,12 +133,491 @@ class CctvService : LifecycleService() {
 
     companion object {
         const val CHANNEL_ID = "pocket_cctv_service"
+        const val ACTION_STOP = "com.jonard.pocketcctv.STOP"
         const val NOTIFICATION_ID = 1001
+
+        private const val STOP_DELAY_MS = 5000L
+        private const val PIXEL_DIFFERENCE = 30
+        private const val MOTION_THRESHOLD = 0.12
+        private const val REQUIRED_HITS = 2
     }
 
     override fun onCreate() {
         super.onCreate()
+
+        cameraExecutor = Executors.newSingleThreadExecutor()
+        recordingsDir.mkdirs()
+
         createNotificationChannel()
+    }
+
+    fun attachPreview(surfaceProvider: Preview.SurfaceProvider?) {
+        cameraPreview?.setSurfaceProvider(surfaceProvider)
+    }
+
+    fun startServiceCamera(
+        onResult: (Camera?, VideoCapture<Recorder>?, String?) -> Unit
+    ) {
+        if (camera != null && videoCapture != null) {
+            onResult(camera, videoCapture, null)
+            return
+        }
+
+        val providerFuture = ProcessCameraProvider.getInstance(this)
+
+        providerFuture.addListener({
+            try {
+                val provider = providerFuture.get()
+                cameraProvider = provider
+
+                val preview = Preview.Builder().build()
+                cameraPreview = preview
+
+                val recorder = Recorder.Builder()
+                    .setQualitySelector(
+                        QualitySelector.from(
+                            Quality.HD,
+                            FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
+                        )
+                    )
+                    .build()
+
+                val capture = VideoCapture.withOutput(recorder)
+
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(
+                        ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST
+                    )
+                    .build()
+
+                // Temporary analyzer: motion detection will be migrated next.
+                analysis.setAnalyzer(cameraExecutor) { image ->
+                    analyzeMotion(image)
+                }
+
+                provider.unbindAll()
+
+                val boundCamera = provider.bindToLifecycle(
+                    this,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
+                    capture,
+                    analysis
+                )
+
+                camera = boundCamera
+                videoCapture = capture
+
+                onResult(boundCamera, capture, null)
+            } catch (error: Exception) {
+                onResult(
+                    null,
+                    null,
+                    error.localizedMessage ?: "Unknown camera error"
+                )
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+
+    fun setArmed(enabled: Boolean) {
+        isArmed = enabled
+        previousFrame = null
+        motionHits = 0
+
+        if (enabled) {
+            statusMessage = "Monitoring armed"
+        } else {
+            handler.removeCallbacks(stopRecordingRunnable)
+
+            if (activeRecording != null) {
+                stopMotionRecording()
+            } else {
+                statusMessage = "Monitoring stopped"
+            }
+        }
+
+        updateServerState()
+    }
+
+    private fun publishLiveFrame(image: ImageProxy) {
+        val server = cctvServer ?: return
+
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastLiveFrameTime < 200L) return
+        lastLiveFrameTime = now
+
+        try {
+            if (image.format != ImageFormat.YUV_420_888) return
+
+            val width = image.width
+            val height = image.height
+            val planes = image.planes
+
+            if (
+                planes.size < 3 ||
+                width <= 0 ||
+                height <= 0 ||
+                width % 2 != 0 ||
+                height % 2 != 0
+            ) return
+
+            val yPlane = planes[0]
+            val uPlane = planes[1]
+            val vPlane = planes[2]
+
+            val yBuffer = yPlane.buffer
+            val uBuffer = uPlane.buffer
+            val vBuffer = vPlane.buffer
+
+            val ySize = width * height
+            val nv21 = ByteArray(ySize + ySize / 2)
+
+            var outputIndex = 0
+
+            for (row in 0 until height) {
+                for (col in 0 until width) {
+                    val index =
+                        row * yPlane.rowStride + col * yPlane.pixelStride
+                    nv21[outputIndex++] = yBuffer.get(index)
+                }
+            }
+
+            val chromaHeight = height / 2
+            val chromaWidth = width / 2
+
+            for (row in 0 until chromaHeight) {
+                for (col in 0 until chromaWidth) {
+                    val uIndex =
+                        row * uPlane.rowStride + col * uPlane.pixelStride
+                    val vIndex =
+                        row * vPlane.rowStride + col * vPlane.pixelStride
+
+                    nv21[outputIndex++] = vBuffer.get(vIndex)
+                    nv21[outputIndex++] = uBuffer.get(uIndex)
+                }
+            }
+
+            val jpegStream = java.io.ByteArrayOutputStream()
+            val yuvImage = YuvImage(
+                nv21,
+                ImageFormat.NV21,
+                width,
+                height,
+                null
+            )
+
+            if (!yuvImage.compressToJpeg(
+                    Rect(0, 0, width, height),
+                    70,
+                    jpegStream
+                )
+            ) return
+
+            val rawBitmap = BitmapFactory.decodeByteArray(
+                jpegStream.toByteArray(),
+                0,
+                jpegStream.size()
+            ) ?: return
+
+            val rotation = image.imageInfo.rotationDegrees
+
+            val finalBitmap = if (rotation != 0) {
+                Bitmap.createBitmap(
+                    rawBitmap,
+                    0,
+                    0,
+                    rawBitmap.width,
+                    rawBitmap.height,
+                    Matrix().apply {
+                        postRotate(rotation.toFloat())
+                    },
+                    true
+                )
+            } else {
+                rawBitmap
+            }
+
+            val finalStream = java.io.ByteArrayOutputStream()
+            finalBitmap.compress(Bitmap.CompressFormat.JPEG, 75, finalStream)
+
+            if (finalBitmap !== rawBitmap) {
+                rawBitmap.recycle()
+            }
+            finalBitmap.recycle()
+
+            server.updateLiveFrame(finalStream.toByteArray())
+
+        } catch (_: Exception) {
+            // Ignore individual live-frame conversion errors.
+        }
+    }
+
+    private fun analyzeMotion(image: ImageProxy) {
+        try {
+            publishLiveFrame(image)
+
+            if (!isArmed) {
+                previousFrame = null
+                motionHits = 0
+                return
+            }
+
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+
+            val width = image.width
+            val height = image.height
+            val rowStride = plane.rowStride
+            val pixelStride = plane.pixelStride
+            val step = 8
+
+            val samplesX = (width + step - 1) / step
+            val samplesY = (height + step - 1) / step
+            val currentFrame = IntArray(samplesX * samplesY)
+
+            var indexOut = 0
+            var y = 0
+
+            while (y < height) {
+                var x = 0
+
+                while (x < width) {
+                    val index = y * rowStride + x * pixelStride
+
+                    if (index < buffer.limit()) {
+                        currentFrame[indexOut++] =
+                            buffer.get(index).toInt() and 0xFF
+                    }
+
+                    x += step
+                }
+
+                y += step
+            }
+
+            val previous = previousFrame
+            previousFrame = currentFrame.copyOf(indexOut)
+
+            if (previous == null || previous.size != indexOut) {
+                motionHits = 0
+                return
+            }
+
+            var changedPixels = 0
+
+            for (i in 0 until indexOut) {
+                if (
+                    kotlin.math.abs(currentFrame[i] - previous[i]) >
+                    PIXEL_DIFFERENCE
+                ) {
+                    changedPixels++
+                }
+            }
+
+            val ratio = changedPixels.toDouble() / indexOut.toDouble()
+
+            if (ratio >= MOTION_THRESHOLD) {
+                motionHits++
+
+                if (motionHits >= REQUIRED_HITS) {
+                    motionHits = 0
+
+                    handler.post {
+                        if (isArmed) onMotionDetected()
+                    }
+                }
+            } else {
+                motionHits = 0
+            }
+
+        } catch (_: Exception) {
+            // Ignore individual frame errors.
+        } finally {
+            image.close()
+        }
+    }
+
+    private fun onMotionDetected() {
+        if (!isArmed) return
+
+        lastMotionTime = System.currentTimeMillis()
+        updateServerState()
+
+        if (activeRecording == null) {
+            startMotionRecording()
+        }
+
+        handler.removeCallbacks(stopRecordingRunnable)
+        handler.postDelayed(stopRecordingRunnable, STOP_DELAY_MS)
+    }
+
+
+    private fun startMotionRecording() {
+        val capture = videoCapture ?: return
+
+        if (!recordingsDir.exists() && !recordingsDir.mkdirs()) {
+            statusMessage = "Cannot create CCTV folder"
+            return
+        }
+
+        val stamp = SimpleDateFormat(
+            "yyyyMMdd_HHmmss",
+            Locale.US
+        ).format(Date())
+
+        val outputFile = File(recordingsDir, "CCTV_$stamp.mp4")
+        val options = FileOutputOptions.Builder(outputFile).build()
+
+        try {
+            activeRecording = capture.output
+                .prepareRecording(this, options)
+                .start(ContextCompat.getMainExecutor(this)) { event ->
+
+                    when (event) {
+                        is VideoRecordEvent.Start -> {
+                            isRecording = true
+                            statusMessage = "MOTION DETECTED • RECORDING"
+                            updateServerState()
+                        }
+
+                        is VideoRecordEvent.Finalize -> {
+                            activeRecording = null
+                            isRecording = false
+                            updateServerState()
+
+                            if (event.hasError()) {
+                                outputFile.delete()
+                                statusMessage =
+                                    "Recording error: ${event.error}"
+                            } else {
+                                MediaScannerConnection.scanFile(
+                                    this,
+                                    arrayOf(outputFile.absolutePath),
+                                    arrayOf("video/mp4"),
+                                    null
+                                )
+
+                                statusMessage = "Saved: ${outputFile.name}"
+                            }
+
+                            if (stopAfterRecordingFinalizes) {
+                                finishServiceStop()
+                            }
+                        }
+                    }
+                }
+
+        } catch (error: Exception) {
+            activeRecording = null
+            isRecording = false
+            statusMessage =
+                "Cannot start recording: ${error.localizedMessage}"
+            updateServerState()
+
+            if (stopAfterRecordingFinalizes) {
+                finishServiceStop()
+            }
+        }
+    }
+
+    private fun stopMotionRecording() {
+        handler.removeCallbacks(stopRecordingRunnable)
+
+        if (activeRecording != null) {
+            statusMessage = "Saving motion recording..."
+            activeRecording?.stop()
+        }
+    }
+
+    fun startHttpServer(): String {
+        cctvServer?.let {
+            return "http://${it.localIpAddress()}:${CctvHttpServer.PORT}"
+        }
+
+        val pin = String.format(
+            Locale.US,
+            "%06d",
+            java.security.SecureRandom().nextInt(1_000_000)
+        )
+
+        val newServer = CctvHttpServer(
+            applicationContext,
+            recordingsDir,
+            pin
+        )
+
+        try {
+            newServer.start(5000, false)
+            cctvServer = newServer
+            serverPin = pin
+            updateServerState()
+
+            return "http://${newServer.localIpAddress()}:${CctvHttpServer.PORT}"
+        } catch (error: Exception) {
+            try {
+                newServer.stop()
+            } catch (_: Exception) {
+            }
+            throw error
+        }
+    }
+
+    fun stopHttpServer() {
+        val server = cctvServer ?: return
+        cctvServer = null
+        serverPin = ""
+
+        try {
+            server.clearLiveFrame()
+            server.clearSessions()
+            server.stop()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun getServerPin(): String = serverPin
+
+    fun getServerUrl(): String? {
+        val server = cctvServer ?: return null
+        return "http://${server.localIpAddress()}:${CctvHttpServer.PORT}"
+    }
+
+    private fun updateServerState() {
+        cctvServer?.updateStatus(isRecording, isArmed)
+    }
+
+    private fun finishServiceStop() {
+        if (serviceStopFinished) return
+        serviceStopFinished = true
+
+        try {
+            cameraProvider?.unbindAll()
+        } catch (_: Exception) {
+        }
+
+        val callback = onServiceStopped
+        onServiceStopped = null
+        callback?.invoke()
+
+        stopForeground(true)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        isArmed = false
+        handler.removeCallbacksAndMessages(null)
+
+        try {
+            activeRecording?.stop()
+            stopHttpServer()
+            cameraProvider?.unbindAll()
+        } catch (_: Exception) {
+        }
+
+        cameraExecutor.shutdown()
+
+        super.onDestroy()
     }
 
     override fun onStartCommand(
@@ -47,12 +627,55 @@ class CctvService : LifecycleService() {
     ): Int {
         super.onStartCommand(intent, flags, startId)
 
+        if (intent?.action == ACTION_STOP) {
+            isArmed = false
+            stopAfterRecordingFinalizes = true
+            handler.removeCallbacksAndMessages(null)
+            previousFrame = null
+            motionHits = 0
+
+            stopHttpServer()
+
+            val recording = activeRecording
+
+            if (recording != null) {
+                try {
+                    recording.stop()
+                } catch (_: Exception) {
+                    activeRecording = null
+                    isRecording = false
+                    updateServerState()
+                    finishServiceStop()
+                }
+            } else {
+                finishServiceStop()
+            }
+
+            return START_NOT_STICKY
+        }
+
+        val stopIntent = Intent(this, CctvService::class.java).apply {
+            action = ACTION_STOP
+        }
+
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            1002,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentTitle("Pocket CCTV is running")
             .setContentText("Camera monitoring service is active")
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Stop CCTV",
+                stopPendingIntent
+            )
             .build()
 
         startForeground(NOTIFICATION_ID, notification)

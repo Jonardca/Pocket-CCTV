@@ -2,6 +2,9 @@
 package com.jonard.pocketcctv
 
 import android.Manifest
+import android.content.ComponentName
+import android.content.Intent
+import android.content.ServiceConnection
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
@@ -17,6 +20,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
@@ -70,6 +74,63 @@ class MainActivity : AppCompatActivity() {
     private lateinit var focusSeekBar: SeekBar
 
     private lateinit var cameraExecutor: java.util.concurrent.ExecutorService
+
+    private var cctvService: CctvService? = null
+    private var serviceBound = false
+    private var serviceStartRequested = false
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            val localBinder = binder as? CctvService.LocalBinder ?: return
+            val service = localBinder.getService()
+            cctvService = service
+            service.onServiceStopped = {
+                runOnUiThread {
+                    camera = null
+                    videoCapture = null
+                    armButton.isEnabled = false
+                    armButton.text = "CCTV STOPPED"
+                    modeText.text = "MOTION DETECTION: DISARMED"
+                    modeText.setTextColor(0xFFFFCC66.toInt())
+                    statusText.text = "CCTV stopped • Close and reopen app to restart"
+                    refreshServerUi()
+                }
+            }
+            service.attachPreview(previewView.surfaceProvider)
+            refreshServerUi()
+            armButton.text = if (service.isArmed) "DISARM CCTV" else "ARM CCTV"
+            modeText.text = if (service.isArmed) {
+                "MOTION DETECTION: ARMED"
+            } else {
+                "MOTION DETECTION: DISARMED"
+            }
+            statusText.text = "Initializing camera service..."
+
+            service.startServiceCamera { boundCamera, capture, error ->
+                if (error != null || boundCamera == null || capture == null) {
+                    statusText.text = "Camera error: ${error ?: "unknown"}"
+                    armButton.isEnabled = false
+                    return@startServiceCamera
+                }
+
+                camera = boundCamera
+                videoCapture = capture
+                configureZoom(boundCamera)
+                configureManualFocus(boundCamera)
+                statusText.text = "Camera ready • Standby"
+                armButton.isEnabled = true
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            cctvService?.onServiceStopped = null
+            cctvService = null
+            camera = null
+            videoCapture = null
+            armButton.isEnabled = false
+            statusText.text = "Camera service disconnected"
+        }
+    }
 
     private lateinit var serverStatusText: TextView
     private lateinit var serverPinText: TextView
@@ -168,8 +229,45 @@ class MainActivity : AppCompatActivity() {
                 )
             }
 
-            else -> startCamera()
+            else -> startAndBindService()
         }
+    }
+
+    private fun startAndBindService() {
+        val serviceIntent = Intent(this, CctvService::class.java)
+
+        try {
+            if (!serviceStartRequested) {
+                ContextCompat.startForegroundService(this, serviceIntent)
+                serviceStartRequested = true
+            }
+
+            if (!serviceBound) {
+                serviceBound = bindService(
+                    serviceIntent,
+                    serviceConnection,
+                    BIND_AUTO_CREATE
+                )
+            }
+
+            if (!serviceBound) {
+                statusText.text = "Unable to bind camera service"
+            }
+        } catch (error: Exception) {
+            statusText.text =
+                "Service error: ${error.localizedMessage ?: "unknown"}"
+            armButton.isEnabled = false
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        cctvService?.attachPreview(previewView.surfaceProvider)
+    }
+
+    override fun onStop() {
+        cctvService?.attachPreview(null)
+        super.onStop()
     }
 
     private fun buildInterface() {
@@ -328,67 +426,58 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleServer() {
-        if (cctvServer != null) {
-            stopCctvServer()
+        val service = cctvService ?: run {
+            Toast.makeText(this, "Camera service is not ready", Toast.LENGTH_SHORT).show()
             return
         }
 
         try {
-            serverPin = String.format(
-                Locale.US,
-                "%06d",
-                java.security.SecureRandom().nextInt(1_000_000)
-            )
+            if (service.getServerUrl() != null) {
+                service.stopHttpServer()
+                refreshServerUi()
+                return
+            }
 
-            val newServer = CctvHttpServer(
-                applicationContext,
-                recordingsDir,
-                serverPin
-            )
+            val url = service.startHttpServer()
+            val pin = service.getServerPin()
 
-            newServer.start(5000, false)
-            cctvServer = newServer
-
-            val ip = newServer.localIpAddress()
-
-            serverStatusText.text = "SERVER: RUNNING • $ip:${CctvHttpServer.PORT}"
-            serverPinText.text = "Viewer PIN: $serverPin"
-            serverButton.text = "STOP SERVER"
+            refreshServerUi()
 
             Toast.makeText(
                 this,
-                "Server started: http://$ip:${CctvHttpServer.PORT}",
+                "Server started: $url",
                 Toast.LENGTH_LONG
             ).show()
 
-            updateServerState()
-
         } catch (error: Exception) {
-            cctvServer = null
-            serverStatusText.text = "SERVER ERROR: ${error.localizedMessage}"
+            serverStatusText.text =
+                "SERVER ERROR: ${error.localizedMessage ?: "unknown"}"
             serverButton.text = "START SERVER"
         }
     }
 
     private fun stopCctvServer() {
-        try {
-            cctvServer?.clearLiveFrame()
-            cctvServer?.clearSessions()
-            cctvServer?.stop()
-        } catch (_: Exception) {
-        }
+        cctvService?.stopHttpServer()
+        refreshServerUi()
+    }
 
-        cctvServer = null
-        serverStatusText.text = "SERVER: STOPPED"
-        serverPinText.text = "Server PIN: Not active"
-        serverButton.text = "START SERVER"
+    private fun refreshServerUi() {
+        val service = cctvService
+        val url = service?.getServerUrl()
+
+        if (url != null) {
+            serverStatusText.text = "SERVER: RUNNING • ${url.removePrefix("http://")}"
+            serverPinText.text = "Viewer PIN: ${service.getServerPin()}"
+            serverButton.text = "STOP SERVER"
+        } else {
+            serverStatusText.text = "SERVER: STOPPED"
+            serverPinText.text = "Server PIN: Not active"
+            serverButton.text = "START SERVER"
+        }
     }
 
     private fun updateServerState() {
-        cctvServer?.updateStatus(
-            activeRecording != null,
-            armed
-        )
+        refreshServerUi()
     }
 
     private fun createLabel(value: String): TextView {
@@ -612,32 +701,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleArmed() {
+        val service = cctvService ?: return
+
         if (camera == null || videoCapture == null) return
 
-        armed = !armed
-        updateServerState()
+        val enable = !service.isArmed
+        service.setArmed(enable)
 
-        if (armed) {
-            previousFrame = null
-            motionHits = 0
-
+        if (enable) {
             armButton.text = "DISARM CCTV"
             modeText.text = "MOTION DETECTION: ARMED"
             modeText.setTextColor(0xFF66FF99.toInt())
-            statusText.text = "Monitoring for movement..."
+            statusText.text = service.statusMessage
         } else {
-            handler.removeCallbacks(stopRecordingRunnable)
-
             armButton.text = "ARM CCTV"
             modeText.text = "MOTION DETECTION: DISARMED"
             modeText.setTextColor(0xFFFFCC66.toInt())
-
-            if (activeRecording != null) {
-                stopMotionRecording()
-            } else {
-                statusText.text = "Monitoring stopped"
-            }
+            statusText.text = service.statusMessage
         }
+
+        refreshServerUi()
     }
 
     private fun publishLiveFrame(image: ImageProxy) {
@@ -1069,7 +1152,7 @@ class MainActivity : AppCompatActivity() {
             requestCode == STORAGE_PERMISSION_REQUEST
         ) {
             if (hasCameraPermission() && hasStoragePermission()) {
-                startCamera()
+                startAndBindService()
             } else {
                 statusText.text = "Camera and storage permissions required"
                 armButton.isEnabled = false
@@ -1078,10 +1161,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        armed = false
-        handler.removeCallbacks(stopRecordingRunnable)
-        activeRecording?.stop()
-        stopCctvServer()
+        if (serviceBound) {
+            cctvService?.attachPreview(null)
+            unbindService(serviceConnection)
+            serviceBound = false
+        }
+
+        cctvService?.onServiceStopped = null
+        cctvService = null
         cameraExecutor.shutdown()
         super.onDestroy()
     }
