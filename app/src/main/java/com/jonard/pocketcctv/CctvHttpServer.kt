@@ -220,6 +220,39 @@ class CctvHttpServer(
                 )
             }
 
+            "/api/recording" -> {
+                val requestedName = session.parameters["name"]?.firstOrNull()
+
+                val file = recordingsDir.listFiles()?.firstOrNull {
+                    requestedName != null &&
+                        it.isFile &&
+                        it.name == requestedName &&
+                        it.extension.equals("mp4", true) &&
+                        it.length() > 0
+                }
+
+                if (file == null) {
+                    jsonResponse(
+                        JSONObject().put("error", "Recording not found"),
+                        Response.Status.NOT_FOUND
+                    )
+                } else {
+                    try {
+                        newFixedLengthResponse(
+                            Response.Status.OK,
+                            "video/mp4",
+                            file.inputStream(),
+                            file.length()
+                        )
+                    } catch (_: Exception) {
+                        jsonResponse(
+                            JSONObject().put("error", "Unable to open recording"),
+                            Response.Status.INTERNAL_ERROR
+                        )
+                    }
+                }
+            }
+
             else -> newFixedLengthResponse(
                 Response.Status.NOT_FOUND,
                 "text/plain",
@@ -314,6 +347,16 @@ class CctvHttpServer(
                         <h3>RECORDINGS</h3>
                         <button onclick="loadRecordings()">REFRESH</button>
                         <div id="recordings"></div>
+
+                        <div id="playerSection" hidden>
+                            <h3 id="playingName">RECORDING PLAYER</h3>
+                            <video id="videoPlayer" controls playsinline
+                                style="width:100%;max-height:55vh;background:#000;">
+                            </video>
+                            <p id="mediaMessage" class="muted"></p>
+                            <button onclick="downloadCurrentRecording()">DOWNLOAD</button>
+                            <button onclick="closePlayer()">CLOSE PLAYER</button>
+                        </div>
                     </div>
                 </div>
 
@@ -401,15 +444,120 @@ class CctvHttpServer(
                         data.recordings.forEach(file => {
                             const item = document.createElement("div");
                             item.className = "item";
-                            item.textContent =
+
+                            const name = document.createElement("div");
+                            name.textContent =
                                 file.name + " • " +
                                 (file.size / 1048576).toFixed(1) + " MB";
 
+                            const playButton = document.createElement("button");
+                            playButton.textContent = "PLAY";
+                            playButton.addEventListener("click", () => {
+                                openRecording(file);
+                            });
+
+                            const downloadButton = document.createElement("button");
+                            downloadButton.textContent = "DOWNLOAD";
+                            downloadButton.addEventListener("click", async () => {
+                                await openRecording(file);
+                                if (currentVideoUrl) {
+                                    downloadCurrentRecording();
+                                }
+                            });
+
+                            item.appendChild(name);
+                            item.appendChild(playButton);
+                            item.appendChild(downloadButton);
                             container.appendChild(item);
                         });
 
                         await loadStatus();
                     }
+                    let currentVideoUrl = "";
+                    let currentFileName = "";
+
+                    async function openRecording(file) {
+                        const section = document.getElementById("playerSection");
+                        const message = document.getElementById("mediaMessage");
+                        const player = document.getElementById("videoPlayer");
+
+                        if (currentVideoUrl) {
+                            URL.revokeObjectURL(currentVideoUrl);
+                        }
+
+                        currentVideoUrl = "";
+                        currentFileName = "";
+                        player.pause();
+                        player.removeAttribute("src");
+                        player.load();
+
+                        section.hidden = false;
+                        message.textContent = "Loading recording...";
+
+                        try {
+                            const response = await authorizedFetch(
+                                "/api/recording?name=" +
+                                encodeURIComponent(file.name)
+                            );
+
+                            if (!response) return;
+
+                            if (!response.ok) {
+                                message.textContent = "Unable to load recording.";
+                                return;
+                            }
+
+                            const blob = await response.blob();
+
+                            if (currentVideoUrl) {
+                                URL.revokeObjectURL(currentVideoUrl);
+                            }
+
+                            currentVideoUrl = URL.createObjectURL(blob);
+                            currentFileName = file.name;
+
+                            const player = document.getElementById("videoPlayer");
+                            player.src = currentVideoUrl;
+                            player.load();
+
+                            document.getElementById("playingName").textContent =
+                                file.name;
+
+                            message.textContent = "Ready to play.";
+                        } catch (error) {
+                            message.textContent = "Playback failed.";
+                        }
+                    }
+
+                    function downloadCurrentRecording() {
+                        if (!currentVideoUrl) return;
+
+                        const link = document.createElement("a");
+                        link.href = currentVideoUrl;
+                        link.download = currentFileName || "recording.mp4";
+
+                        document.body.appendChild(link);
+                        link.click();
+                        link.remove();
+                    }
+
+                    function closePlayer() {
+                        const player = document.getElementById("videoPlayer");
+
+                        player.pause();
+                        player.removeAttribute("src");
+                        player.load();
+
+                        if (currentVideoUrl) {
+                            URL.revokeObjectURL(currentVideoUrl);
+                        }
+
+                        currentVideoUrl = "";
+                        currentFileName = "";
+
+                        document.getElementById("playerSection").hidden = true;
+                    }
+
                 </script>
             </body>
             </html>
