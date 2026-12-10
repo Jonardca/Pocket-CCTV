@@ -2,6 +2,13 @@
 package com.jonard.pocketcctv
 
 import android.Manifest
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.ImageFormat
+import android.graphics.YuvImage
+import android.os.SystemClock
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
@@ -69,7 +76,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var serverButton: Button
     private lateinit var monitorButton: Button
 
+    @Volatile
     private var cctvServer: CctvHttpServer? = null
+
+    @Volatile
+    private var lastLiveFrameTime = 0L
     private var serverPin = ""
 
     private var videoCapture: VideoCapture<Recorder>? = null
@@ -361,6 +372,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopCctvServer() {
         try {
+            cctvServer?.clearLiveFrame()
             cctvServer?.clearSessions()
             cctvServer?.stop()
         } catch (_: Exception) {
@@ -628,8 +640,127 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun publishLiveFrame(image: ImageProxy) {
+        val server = cctvServer ?: return
+
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastLiveFrameTime < 200L) return
+        lastLiveFrameTime = now
+
+        try {
+            if (image.format != ImageFormat.YUV_420_888) return
+
+            val width = image.width
+            val height = image.height
+            val planes = image.planes
+
+            if (
+                planes.size < 3 ||
+                width <= 0 ||
+                height <= 0 ||
+                width % 2 != 0 ||
+                height % 2 != 0
+            ) return
+
+            val yPlane = planes[0]
+            val uPlane = planes[1]
+            val vPlane = planes[2]
+
+            val yBuffer = yPlane.buffer
+            val uBuffer = uPlane.buffer
+            val vBuffer = vPlane.buffer
+
+            val ySize = width * height
+            val nv21 = ByteArray(ySize + ySize / 2)
+
+            var outputIndex = 0
+
+            for (row in 0 until height) {
+                for (col in 0 until width) {
+                    val index =
+                        row * yPlane.rowStride + col * yPlane.pixelStride
+
+                    nv21[outputIndex++] = yBuffer.get(index)
+                }
+            }
+
+            val chromaHeight = height / 2
+            val chromaWidth = width / 2
+
+            for (row in 0 until chromaHeight) {
+                for (col in 0 until chromaWidth) {
+                    val uIndex =
+                        row * uPlane.rowStride + col * uPlane.pixelStride
+                    val vIndex =
+                        row * vPlane.rowStride + col * vPlane.pixelStride
+
+                    nv21[outputIndex++] = vBuffer.get(vIndex)
+                    nv21[outputIndex++] = uBuffer.get(uIndex)
+                }
+            }
+
+            val jpegStream = java.io.ByteArrayOutputStream()
+
+            val yuvImage = YuvImage(
+                nv21,
+                ImageFormat.NV21,
+                width,
+                height,
+                null
+            )
+
+            if (!yuvImage.compressToJpeg(
+                    Rect(0, 0, width, height),
+                    70,
+                    jpegStream
+                )
+            ) {
+                return
+            }
+
+            val rawBitmap = BitmapFactory.decodeByteArray(
+                jpegStream.toByteArray(),
+                0,
+                jpegStream.size()
+            ) ?: return
+
+            val rotation = image.imageInfo.rotationDegrees
+
+            val finalBitmap = if (rotation != 0) {
+                Bitmap.createBitmap(
+                    rawBitmap,
+                    0,
+                    0,
+                    rawBitmap.width,
+                    rawBitmap.height,
+                    Matrix().apply {
+                        postRotate(rotation.toFloat())
+                    },
+                    true
+                )
+            } else {
+                rawBitmap
+            }
+
+            val finalStream = java.io.ByteArrayOutputStream()
+            finalBitmap.compress(Bitmap.CompressFormat.JPEG, 75, finalStream)
+
+            if (finalBitmap !== rawBitmap) {
+                rawBitmap.recycle()
+            }
+            finalBitmap.recycle()
+
+            server.updateLiveFrame(finalStream.toByteArray())
+
+        } catch (_: Exception) {
+            // Ignore individual live-frame conversion errors.
+        }
+    }
+
     private fun analyzeMotion(image: ImageProxy) {
         try {
+            publishLiveFrame(image)
+
             if (!armed) {
                 previousFrame = null
                 motionHits = 0

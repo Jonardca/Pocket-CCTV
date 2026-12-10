@@ -65,6 +65,17 @@ class CctvHttpServer(
     @Volatile
     private var motionArmed = false
 
+    @Volatile
+    private var latestLiveFrame: ByteArray? = null
+
+    fun updateLiveFrame(frame: ByteArray) {
+        latestLiveFrame = frame
+    }
+
+    fun clearLiveFrame() {
+        latestLiveFrame = null
+    }
+
     fun updateStatus(recording: Boolean, armed: Boolean) {
         recordingActive = recording
         motionArmed = armed
@@ -183,6 +194,24 @@ class CctvHttpServer(
         }
 
         return when (uri) {
+            "/api/live-frame" -> {
+                val frame = latestLiveFrame
+
+                if (frame == null || frame.isEmpty()) {
+                    jsonResponse(
+                        JSONObject().put("error", "Live frame not available"),
+                        Response.Status.SERVICE_UNAVAILABLE
+                    )
+                } else {
+                    newFixedLengthResponse(
+                        Response.Status.OK,
+                        "image/jpeg",
+                        java.io.ByteArrayInputStream(frame),
+                        frame.size.toLong()
+                    )
+                }
+            }
+
             "/api/status" -> {
                 val json = JSONObject()
                     .put("server", "running")
@@ -344,6 +373,13 @@ class CctvHttpServer(
                         <h3>SERVER STATUS</h3>
                         <p id="status">Connected</p>
 
+                        <h3>LIVE MONITOR</h3>
+                        <div style="background:#000;border-radius:8px;overflow:hidden;">
+                            <img id="liveImage" alt="Live camera feed"
+                                style="display:block;width:100%;min-height:180px;object-fit:contain;">
+                        </div>
+                        <p id="liveMessage" class="muted">Connecting to camera...</p>
+
                         <h3>RECORDINGS</h3>
                         <button onclick="loadRecordings()">REFRESH</button>
                         <div id="recordings"></div>
@@ -389,6 +425,7 @@ class CctvHttpServer(
 
                             await loadStatus();
                             await loadRecordings();
+                            startLiveMonitor();
                         } catch (error) {
                             document.getElementById("message").textContent =
                                 "Connection failed";
@@ -412,6 +449,68 @@ class CctvHttpServer(
                         }
 
                         return response;
+                    }
+
+                    let currentLiveUrl = "";
+
+                    function startLiveMonitor() {
+                        liveMonitorLoop();
+                    }
+
+                    async function liveMonitorLoop() {
+                        if (!token || document.getElementById("dashboard").hidden) {
+                            return;
+                        }
+
+                        try {
+                            const response = await authorizedFetch("/api/live-frame?t=" + Date.now());
+
+                            if (!response) return;
+
+                            if (response.status === 503) {
+                                document.getElementById("liveMessage").textContent =
+                                    "Waiting for camera frame...";
+                            } else if (!response.ok) {
+                                document.getElementById("liveMessage").textContent =
+                                    "Live monitor unavailable.";
+                            } else {
+                                const blob = await response.blob();
+
+                                if (!token) return;
+
+                                const nextUrl = URL.createObjectURL(blob);
+                                const image = document.getElementById("liveImage");
+                                const previousUrl = currentLiveUrl;
+
+                                currentLiveUrl = nextUrl;
+
+                                image.onload = () => {
+                                    if (previousUrl) {
+                                        URL.revokeObjectURL(previousUrl);
+                                    }
+                                };
+
+                                image.onerror = () => {
+                                    URL.revokeObjectURL(nextUrl);
+
+                                    if (currentLiveUrl === nextUrl) {
+                                        currentLiveUrl = "";
+                                    }
+                                };
+
+                                image.src = nextUrl;
+
+                                document.getElementById("liveMessage").textContent =
+                                    "LIVE • Updating camera feed";
+                            }
+                        } catch (error) {
+                            document.getElementById("liveMessage").textContent =
+                                "Connection interrupted. Reconnecting...";
+                        }
+
+                        if (token && !document.getElementById("dashboard").hidden) {
+                            setTimeout(liveMonitorLoop, 200);
+                        }
                     }
 
                     async function loadStatus() {
