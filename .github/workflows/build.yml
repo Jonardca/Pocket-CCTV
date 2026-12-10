@@ -1,4 +1,3 @@
-
 name: Build Pocket CCTV APK
 
 on:
@@ -19,6 +18,19 @@ jobs:
         with:
           distribution: "temurin"
           java-version: "17"
+
+      - name: Restore permanent debug keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$DEBUG_KEYSTORE_BASE64" || {
+            echo "Missing DEBUG_KEYSTORE_BASE64 repository secret"
+            exit 1
+          }
+          mkdir -p "$HOME/.android"
+          printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/debug.keystore"
+          chmod 600 "$HOME/.android/debug.keystore"
+          keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
