@@ -3,6 +3,8 @@ package com.jonard.pocketcctv
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Bundle
@@ -10,16 +12,25 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.VideoView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.MeteringPointFactory
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FileOutputOptions
@@ -34,12 +45,10 @@ import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import java.io.File
-import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
@@ -47,16 +56,35 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var modeText: TextView
     private lateinit var armButton: Button
-    private lateinit var cameraExecutor: ExecutorService
+    private lateinit var zoomText: TextView
+    private lateinit var focusText: TextView
+    private lateinit var focusModeButton: Button
+    private lateinit var zoomSeekBar: SeekBar
+    private lateinit var focusSeekBar: SeekBar
+
+    private lateinit var cameraExecutor: java.util.concurrent.ExecutorService
 
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
+    private var camera: Camera? = null
+    private var cameraProvider: ProcessCameraProvider? = null
 
     @Volatile
     private var armed = false
 
     @Volatile
     private var lastMotionTime = 0L
+
+    @Volatile
+    private var motionHits = 0
+
+    @Volatile
+    private var previousFrame: IntArray? = null
+
+    private var manualFocusSupported = false
+    private var maxFocusDistance = 0f
+    private var manualFocusEnabled = false
+    private var maxZoom = 1f
 
     private val handler = Handler(Looper.getMainLooper())
 
@@ -87,8 +115,6 @@ class MainActivity : AppCompatActivity() {
         private const val STORAGE_PERMISSION_REQUEST = 1002
 
         private const val STOP_DELAY_MS = 5000L
-
-        // Medium sensitivity
         private const val PIXEL_DIFFERENCE = 30
         private const val MOTION_THRESHOLD = 0.12
         private const val REQUIRED_HITS = 2
@@ -97,11 +123,10 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        cameraExecutor = Executors.newSingleThreadExecutor()
+        cameraExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
         recordingsDir.mkdirs()
 
         buildInterface()
-
         checkPermissions()
     }
 
@@ -131,7 +156,7 @@ class MainActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xFF101820.toInt())
-            setPadding(16, 16, 16, 16)
+            setPadding(12, 8, 12, 8)
         }
 
         val title = TextView(this).apply {
@@ -141,11 +166,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
         }
 
-        root.addView(
-            title,
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(48)
-        )
+        root.addView(title, LinearLayout.LayoutParams.MATCH_PARENT, dp(42))
 
         previewView = PreviewView(this).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
@@ -160,64 +181,118 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        modeText = TextView(this).apply {
-            text = "MOTION DETECTION: DISARMED"
-            textSize = 16f
-            setTextColor(0xFFFFCC66.toInt())
-            gravity = Gravity.CENTER
+        previewView.setOnTouchListener { view, event ->
+            if (event.action == MotionEvent.ACTION_UP) {
+                focusOnPoint(event.x, event.y)
+                view.performClick()
+            }
+            true
         }
 
-        root.addView(
-            modeText,
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(42)
-        )
+        zoomText = createLabel("ZOOM: 1.0x")
+        root.addView(zoomText)
 
-        statusText = TextView(this).apply {
-            text = "Camera starting..."
-            textSize = 14f
-            setTextColor(0xFFFFFFFF.toInt())
-            gravity = Gravity.CENTER
+        zoomSeekBar = SeekBar(this).apply {
+            max = 10
+            progress = 10
+            isEnabled = false
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(
+                    seekBar: SeekBar?,
+                    progress: Int,
+                    fromUser: Boolean
+                ) {
+                    if (fromUser) {
+                        val zoom = (progress.coerceAtLeast(10) / 10f)
+                            .coerceAtMost(maxZoom)
+
+                        camera?.cameraControl?.setZoomRatio(zoom)
+                        zoomText.text = "ZOOM: %.1fx".format(zoom)
+                    }
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
         }
+        root.addView(zoomSeekBar)
 
-        root.addView(
-            statusText,
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(42)
-        )
+        focusText = createLabel("FOCUS: AUTO")
+        root.addView(focusText)
+
+        focusModeButton = Button(this).apply {
+            text = "SWITCH TO MANUAL FOCUS"
+            isEnabled = false
+            setOnClickListener { toggleFocusMode() }
+        }
+        root.addView(focusModeButton)
+
+        focusSeekBar = SeekBar(this).apply {
+            max = 100
+            progress = 0
+            isEnabled = false
+
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(
+                    seekBar: SeekBar?,
+                    progress: Int,
+                    fromUser: Boolean
+                ) {
+                    if (fromUser && manualFocusEnabled) {
+                        applyManualFocus(progress)
+                    }
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+        }
+        root.addView(focusSeekBar)
+
+        modeText = createLabel("MOTION DETECTION: DISARMED")
+        root.addView(modeText, LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
+
+        statusText = createLabel("Camera starting...")
+        root.addView(statusText, LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
 
         armButton = Button(this).apply {
             text = "ARM CCTV"
             isEnabled = false
             setOnClickListener { toggleArmed() }
         }
-
-        root.addView(
-            armButton,
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(56)
-        )
+        root.addView(armButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(52))
 
         val videosButton = Button(this).apply {
             text = "MY CCTV RECORDINGS"
             setOnClickListener { showRecordings() }
         }
-
-        root.addView(
-            videosButton,
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(52)
-        )
+        root.addView(videosButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(48))
 
         setContentView(root)
     }
 
+    private fun createLabel(value: String): TextView {
+        return TextView(this).apply {
+            text = value
+            textSize = 14f
+            setTextColor(0xFFFFFFFF.toInt())
+            gravity = Gravity.CENTER
+        }
+    }
+
     private fun startCamera() {
+        statusText.text = "Initializing camera..."
+
+        armButton.isEnabled = false
+        zoomSeekBar.isEnabled = false
+        focusModeButton.isEnabled = false
+
         val providerFuture = ProcessCameraProvider.getInstance(this)
 
         providerFuture.addListener({
             try {
-                val cameraProvider = providerFuture.get()
+                val provider = providerFuture.get()
+                cameraProvider = provider
 
                 val preview = Preview.Builder()
                     .build()
@@ -246,9 +321,9 @@ class MainActivity : AppCompatActivity() {
                     analyzeMotion(image)
                 }
 
-                cameraProvider.unbindAll()
+                provider.unbindAll()
 
-                cameraProvider.bindToLifecycle(
+                val boundCamera = provider.bindToLifecycle(
                     this,
                     CameraSelector.DEFAULT_BACK_CAMERA,
                     preview,
@@ -256,24 +331,173 @@ class MainActivity : AppCompatActivity() {
                     analysis
                 )
 
+                camera = boundCamera
                 videoCapture = capture
 
-                statusText.text = "Camera ready • Waiting"
+                configureZoom(boundCamera)
+                configureManualFocus(boundCamera)
+
+                statusText.text = "Camera ready • Standby"
                 armButton.isEnabled = true
 
             } catch (error: Exception) {
                 statusText.text =
                     "Camera error: ${error.localizedMessage ?: "unknown"}"
+                armButton.isEnabled = false
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
+    private fun configureZoom(boundCamera: Camera) {
+        val state = boundCamera.cameraInfo.zoomState.value
+
+        maxZoom = state?.maxZoomRatio ?: 1f
+        val minZoom = state?.minZoomRatio ?: 1f
+
+        zoomSeekBar.max = (maxZoom * 10).toInt().coerceAtLeast(10)
+        zoomSeekBar.progress = (minZoom * 10).toInt().coerceAtLeast(10)
+        zoomSeekBar.isEnabled = maxZoom > minZoom
+
+        zoomText.text = "ZOOM: %.1fx / %.1fx".format(minZoom, maxZoom)
+
+        boundCamera.cameraControl.setZoomRatio(minZoom)
+    }
+
+    private fun configureManualFocus(boundCamera: Camera) {
+        try {
+            val cameraInfo = Camera2CameraInfo.from(boundCamera.cameraInfo)
+
+            val distance = cameraInfo.getCameraCharacteristic(
+                CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE
+            )
+
+            maxFocusDistance = distance ?: 0f
+            manualFocusSupported = maxFocusDistance > 0f
+
+            focusModeButton.isEnabled = manualFocusSupported
+            focusSeekBar.isEnabled = false
+
+            if (manualFocusSupported) {
+                focusText.text = "FOCUS: AUTO • MANUAL AVAILABLE"
+                focusModeButton.text = "SWITCH TO MANUAL FOCUS"
+            } else {
+                focusText.text = "FOCUS: AUTO • MANUAL NOT SUPPORTED"
+                focusModeButton.text = "MANUAL FOCUS UNAVAILABLE"
+            }
+        } catch (_: Exception) {
+            manualFocusSupported = false
+            focusModeButton.isEnabled = false
+            focusSeekBar.isEnabled = false
+            focusText.text = "FOCUS: AUTO"
+        }
+    }
+
+    private fun toggleFocusMode() {
+        if (!manualFocusSupported || camera == null) return
+
+        manualFocusEnabled = !manualFocusEnabled
+
+        if (manualFocusEnabled) {
+            focusModeButton.text = "SWITCH TO AUTOFOCUS"
+            focusSeekBar.isEnabled = true
+            focusText.text = "FOCUS: MANUAL"
+            applyManualFocus(focusSeekBar.progress)
+        } else {
+            focusModeButton.text = "SWITCH TO MANUAL FOCUS"
+            focusSeekBar.isEnabled = false
+            focusText.text = "FOCUS: AUTO"
+
+            try {
+                val options = CaptureRequestOptions.Builder()
+                    .setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AF_MODE,
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                    )
+                    .build()
+
+                Camera2CameraControl.from(
+                    camera!!.cameraControl
+                ).setCaptureRequestOptions(options)
+            } catch (_: Exception) {
+                statusText.text = "Autofocus request failed"
+            }
+        }
+    }
+
+    private fun applyManualFocus(progress: Int) {
+        val boundCamera = camera ?: return
+        if (!manualFocusSupported) return
+
+        // 0 = infinity, 100 = nearest supported focus distance
+        val distance = maxFocusDistance * (progress / 100f)
+
+        try {
+            val options = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    CaptureRequest.CONTROL_AF_MODE_OFF
+                )
+                .setCaptureRequestOption(
+                    CaptureRequest.LENS_FOCUS_DISTANCE,
+                    distance
+                )
+                .build()
+
+            Camera2CameraControl.from(
+                boundCamera.cameraControl
+            ).setCaptureRequestOptions(options)
+
+            focusText.text = "MANUAL FOCUS: $progress%"
+
+        } catch (_: Exception) {
+            statusText.text = "Manual focus request failed"
+        }
+    }
+
+    private fun focusOnPoint(x: Float, y: Float) {
+        val boundCamera = camera ?: return
+
+        if (manualFocusEnabled) {
+            Toast.makeText(
+                this,
+                "Switch to autofocus to use tap-to-focus",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        try {
+            val factory: MeteringPointFactory =
+                previewView.meteringPointFactory
+
+            val point = factory.createPoint(x, y)
+
+            val action = FocusMeteringAction.Builder(
+                point,
+                FocusMeteringAction.FLAG_AF or
+                    FocusMeteringAction.FLAG_AE
+            )
+                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                .build()
+
+            boundCamera.cameraControl.startFocusAndMetering(action)
+
+            statusText.text = "Tap-to-focus requested"
+
+        } catch (_: Exception) {
+            statusText.text = "Tap-to-focus unavailable"
+        }
+    }
+
     private fun toggleArmed() {
-        if (videoCapture == null) return
+        if (camera == null || videoCapture == null) return
 
         armed = !armed
 
         if (armed) {
+            previousFrame = null
+            motionHits = 0
+
             armButton.text = "DISARM CCTV"
             modeText.text = "MOTION DETECTION: ARMED"
             modeText.setTextColor(0xFF66FF99.toInt())
@@ -306,15 +530,17 @@ class MainActivity : AppCompatActivity() {
 
             val width = image.width
             val height = image.height
-
             val rowStride = plane.rowStride
             val pixelStride = plane.pixelStride
-
             val step = 8
 
-            val currentFrame = ArrayList<Int>()
+            val samplesX = (width + step - 1) / step
+            val samplesY = (height + step - 1) / step
+            val currentFrame = IntArray(samplesX * samplesY)
 
+            var indexOut = 0
             var y = 0
+
             while (y < height) {
                 var x = 0
 
@@ -322,9 +548,8 @@ class MainActivity : AppCompatActivity() {
                     val index = y * rowStride + x * pixelStride
 
                     if (index < buffer.limit()) {
-                        currentFrame.add(
+                        currentFrame[indexOut++] =
                             buffer.get(index).toInt() and 0xFF
-                        )
                     }
 
                     x += step
@@ -334,38 +559,35 @@ class MainActivity : AppCompatActivity() {
             }
 
             val previous = previousFrame
-            previousFrame = currentFrame
+            previousFrame = currentFrame.copyOf(indexOut)
 
-            if (previous == null || previous.size != currentFrame.size) {
+            if (previous == null || previous.size != indexOut) {
                 motionHits = 0
                 return
             }
 
             var changedPixels = 0
 
-            for (i in currentFrame.indices) {
-                val difference = kotlin.math.abs(
-                    currentFrame[i] - previous[i]
-                )
-
-                if (difference > PIXEL_DIFFERENCE) {
+            for (i in 0 until indexOut) {
+                if (
+                    kotlin.math.abs(
+                        currentFrame[i] - previous[i]
+                    ) > PIXEL_DIFFERENCE
+                ) {
                     changedPixels++
                 }
             }
 
-            val motionRatio =
-                changedPixels.toDouble() / currentFrame.size.toDouble()
+            val ratio = changedPixels.toDouble() / indexOut.toDouble()
 
-            if (motionRatio >= MOTION_THRESHOLD) {
+            if (ratio >= MOTION_THRESHOLD) {
                 motionHits++
 
                 if (motionHits >= REQUIRED_HITS) {
                     motionHits = 0
 
                     runOnUiThread {
-                        if (armed) {
-                            onMotionDetected()
-                        }
+                        if (armed) onMotionDetected()
                     }
                 }
             } else {
@@ -373,14 +595,11 @@ class MainActivity : AppCompatActivity() {
             }
 
         } catch (_: Exception) {
-            // Ignore an individual analysis frame error.
+            // Ignore individual frame errors.
         } finally {
             image.close()
         }
     }
-
-    private var previousFrame: ArrayList<Int>? = null
-    private var motionHits = 0
 
     private fun onMotionDetected() {
         if (!armed) return
@@ -408,11 +627,7 @@ class MainActivity : AppCompatActivity() {
             Locale.US
         ).format(Date())
 
-        val outputFile = File(
-            recordingsDir,
-            "CCTV_$stamp.mp4"
-        )
-
+        val outputFile = File(recordingsDir, "CCTV_$stamp.mp4")
         val options = FileOutputOptions.Builder(outputFile).build()
 
         try {
@@ -422,7 +637,8 @@ class MainActivity : AppCompatActivity() {
 
                     when (event) {
                         is VideoRecordEvent.Start -> {
-                            statusText.text = "● MOTION DETECTED • RECORDING"
+                            statusText.text =
+                                "● MOTION DETECTED • RECORDING"
                         }
 
                         is VideoRecordEvent.Finalize -> {
@@ -481,12 +697,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(16, 16, 16, 16)
         }
 
-        val heading = TextView(this).apply {
-            text = "CCTV RECORDINGS (${videos.size})"
-            textSize = 20f
-            setTextColor(0xFFFFFFFF.toInt())
-            gravity = Gravity.CENTER
-        }
+        val heading = createLabel("CCTV RECORDINGS (${videos.size})")
+        heading.textSize = 20f
 
         root.addView(
             heading,
@@ -498,17 +710,10 @@ class MainActivity : AppCompatActivity() {
             text = "BACK TO CAMERA"
             setOnClickListener { buildInterface() }
         }
-
         root.addView(backButton)
 
         if (videos.isEmpty()) {
-            val empty = TextView(this).apply {
-                text = "No recordings yet."
-                textSize = 16f
-                setTextColor(0xFFFFFFFF.toInt())
-                gravity = Gravity.CENTER
-            }
-
+            val empty = createLabel("No recordings yet.")
             root.addView(
                 empty,
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -539,13 +744,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(12, 12, 12, 12)
         }
 
-        val title = TextView(this).apply {
-            text = file.name
-            textSize = 16f
-            setTextColor(0xFFFFFFFF.toInt())
-            gravity = Gravity.CENTER
-        }
-
+        val title = createLabel(file.name)
         root.addView(
             title,
             LinearLayout.LayoutParams.MATCH_PARENT,
@@ -570,13 +769,11 @@ class MainActivity : AppCompatActivity() {
                 showRecordings()
             }
         }
-
         root.addView(backButton)
 
         setContentView(root)
 
         videoView.setVideoURI(Uri.fromFile(file))
-
         videoView.setOnPreparedListener {
             videoView.start()
         }
@@ -630,6 +827,7 @@ class MainActivity : AppCompatActivity() {
                 startCamera()
             } else {
                 statusText.text = "Camera and storage permissions required"
+                armButton.isEnabled = false
             }
         }
     }
