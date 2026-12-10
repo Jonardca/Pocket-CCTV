@@ -3,12 +3,32 @@ package com.jonard.pocketcctv
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.os.Binder
 import android.os.Build
 import android.content.Intent
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
 
 class CctvService : LifecycleService() {
+
+    inner class LocalBinder : Binder() {
+        fun getService(): CctvService = this@CctvService
+    }
+
+    private val localBinder = LocalBinder()
+
+    @Volatile
+    var isArmed = false
+        private set
+
+    @Volatile
+    var isRecording = false
+        private set
+
+    override fun onBind(intent: Intent): android.os.IBinder {
+        super.onBind(intent)
+        return localBinder
+    }
 
     companion object {
         const val CHANNEL_ID = "pocket_cctv_service"
