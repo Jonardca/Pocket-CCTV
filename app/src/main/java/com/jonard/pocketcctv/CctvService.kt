@@ -108,6 +108,15 @@ class CctvService : LifecycleService() {
     private var minZoom = 1f
     private var maxZoom = 1f
 
+    // Night Mode exposure-compensation capability.
+    @Volatile
+    private var nightModeSupported = false
+    @Volatile
+    private var maxExposureCompensationIndex = 0
+    @Volatile
+    private var nightModeEnabled = false
+    private val nightModeRequestId = java.util.concurrent.atomic.AtomicLong(0L)
+
 
     @Volatile
     var isArmed = false
@@ -233,6 +242,24 @@ class CctvService : LifecycleService() {
 
 
     private fun configureServiceCameraControls(boundCamera: Camera) {
+        nightModeRequestId.incrementAndGet()
+        try {
+            val exposureState = boundCamera.cameraInfo.exposureState
+            val exposureRange = exposureState.exposureCompensationRange
+            val exposureStep = exposureState.exposureCompensationStep
+
+            maxExposureCompensationIndex = exposureRange.upper
+            nightModeSupported =
+                maxExposureCompensationIndex > 0 &&
+                exposureStep.numerator > 0 &&
+                exposureStep.denominator > 0
+        } catch (_: Exception) {
+            nightModeSupported = false
+            maxExposureCompensationIndex = 0
+        }
+
+        nightModeEnabled = false
+
         val zoom = boundCamera.cameraInfo.zoomState.value
         minZoom = zoom?.minZoomRatio ?: 1f
         maxZoom = zoom?.maxZoomRatio ?: 1f
@@ -269,6 +296,60 @@ class CctvService : LifecycleService() {
             .put("manualFocusSupported", manualFocusSupported)
             .put("manualFocusEnabled", manualFocusEnabled)
             .put("focusProgress", focusProgress)
+            .put("nightModeSupported", nightModeSupported)
+            .put("nightModeEnabled", nightModeEnabled)
+            .put("maxExposureCompensationIndex", maxExposureCompensationIndex)
+    }
+
+    fun setNightMode(enabled: Boolean): Boolean {
+        val requestId = nightModeRequestId.incrementAndGet()
+        val currentCamera = camera ?: return false
+        if (enabled && !nightModeSupported) return false
+
+        val targetIndex = if (enabled) {
+            try {
+                val step = currentCamera.cameraInfo.exposureState
+                    .exposureCompensationStep
+                val stepValue =
+                    step.numerator.toDouble() / step.denominator.toDouble()
+
+                if (stepValue <= 0.0) return false
+
+                kotlin.math.ceil(1.0 / stepValue)
+                    .toInt()
+                    .coerceAtLeast(1)
+                    .coerceAtMost(maxExposureCompensationIndex)
+            } catch (_: Exception) {
+                return false
+            }
+        } else {
+            0
+        }
+
+        return try {
+            val future = currentCamera.cameraControl
+                .setExposureCompensationIndex(targetIndex)
+
+            nightModeEnabled = enabled
+
+            future.addListener({
+                if (requestId == nightModeRequestId.get()) {
+                    try {
+                        val appliedIndex = future.get()
+                        nightModeEnabled = appliedIndex > 0
+                    } catch (_: Exception) {
+                        nightModeEnabled = false
+                    }
+                }
+            }, ContextCompat.getMainExecutor(this))
+
+            true
+        } catch (_: Exception) {
+            if (requestId == nightModeRequestId.get()) {
+                nightModeEnabled = false
+            }
+            false
+        }
     }
 
     fun setZoomRatio(ratio: Float): Boolean {
@@ -373,6 +454,7 @@ class CctvService : LifecycleService() {
 
     private fun publishLiveFrame(image: ImageProxy) {
         val server = cctvServer ?: return
+        if (!server.hasActiveViewer()) return
 
         val now = SystemClock.elapsedRealtime()
         if (now - lastLiveFrameTime < 200L) return
@@ -679,7 +761,8 @@ class CctvService : LifecycleService() {
             cameraInfoProvider = { cameraControlInfo() },
             onSetZoom = { ratio -> setZoomRatio(ratio) },
             onSetFocusMode = { enabled -> setManualFocusEnabled(enabled) },
-            onSetFocusProgress = { progress -> setManualFocusProgress(progress) }
+            onSetFocusProgress = { progress -> setManualFocusProgress(progress) },
+            onSetNightMode = { enabled -> setNightMode(enabled) }
         )
 
         try {

@@ -20,7 +20,8 @@ class CctvHttpServer(
     private val cameraInfoProvider: () -> JSONObject,
     private val onSetZoom: (Float) -> Boolean,
     private val onSetFocusMode: (Boolean) -> Boolean,
-    private val onSetFocusProgress: (Int) -> Boolean
+    private val onSetFocusProgress: (Int) -> Boolean,
+    private val onSetNightMode: (Boolean) -> Boolean
 ) : NanoHTTPD(PORT) {
 
     companion object {
@@ -70,6 +71,13 @@ class CctvHttpServer(
 
     @Volatile
     private var latestLiveFrame: ByteArray? = null
+
+    @Volatile
+    private var lastViewerRequestAt = 0L
+
+    fun hasActiveViewer(): Boolean {
+        return System.currentTimeMillis() - lastViewerRequestAt < 1500L
+    }
 
     fun updateLiveFrame(frame: ByteArray) {
         latestLiveFrame = frame
@@ -207,7 +215,8 @@ class CctvHttpServer(
 
             "/api/camera/zoom",
             "/api/camera/focus-mode",
-            "/api/camera/focus" -> {
+            "/api/camera/focus",
+            "/api/camera/night-mode" -> {
                 if (session.method != Method.POST) {
                     jsonResponse(
                         JSONObject().put("error", "Method not allowed"),
@@ -225,6 +234,9 @@ class CctvHttpServer(
 
                             "/api/camera/focus-mode" ->
                                 onSetFocusMode(input.optBoolean("enabled", false))
+
+                            "/api/camera/night-mode" ->
+                                onSetNightMode(input.optBoolean("enabled", false))
 
                             else ->
                                 onSetFocusProgress(input.optInt("progress", -1))
@@ -248,6 +260,10 @@ class CctvHttpServer(
             }
 
             "/api/live-frame" -> {
+                if (session.method == Method.GET) {
+                    lastViewerRequestAt = System.currentTimeMillis()
+                }
+
                 val frame = latestLiveFrame
 
                 if (frame == null || frame.isEmpty()) {
@@ -452,6 +468,16 @@ class CctvHttpServer(
                                 oninput="updateFocusLabel(this.value)"
                                 onchange="setFocus(this.value)" disabled>
                         </div>
+                        <div class="item">
+                            <p>NIGHT MODE (VIDEO)</p>
+                            <button id="nightModeButton"
+                                onclick="setNightMode(!nightModeEnabled)" disabled>
+                                NIGHT MODE: OFF
+                            </button>
+                            <p id="nightModeStatus" class="muted">
+                                Checking camera support...
+                            </p>
+                        </div>
                         <p id="cameraControlMessage" class="muted"></p>
 
                         <h3>RECORDINGS</h3>
@@ -472,6 +498,7 @@ class CctvHttpServer(
 
                 <script>
                     let token = "";
+                    let nightModeEnabled = false;
 
                     async function login() {
                         const pin = document.getElementById("pin").value;
@@ -583,6 +610,20 @@ class CctvHttpServer(
                               !supported ? "Manual focus not supported by this camera." :
                               manual ? "Manual focus active." : "Auto focus active.";
 
+                          nightModeEnabled = !!data.nightModeEnabled;
+                          const nightSupported = !!data.nightModeSupported;
+                          const nightButton = document.getElementById("nightModeButton");
+                          nightButton.disabled = !data.available || !nightSupported;
+                          nightButton.textContent =
+                              "NIGHT MODE: " + (nightModeEnabled ? "ON" : "OFF");
+
+                          document.getElementById("nightModeStatus").textContent =
+                              !data.available ? "Waiting for camera..." :
+                              !nightSupported ? "Not supported by this camera." :
+                              nightModeEnabled
+                                  ? "Exposure compensation active. Auto exposure remains enabled."
+                                  : "Video exposure boost is off.";
+
                           document.getElementById("cameraControlMessage").textContent =
                               data.available ? "" : "Waiting for camera...";
                       }
@@ -639,6 +680,22 @@ class CctvHttpServer(
                           document.getElementById("focusSlider").value = data.focusProgress;
                           updateFocusLabel(data.focusProgress);
                           document.getElementById("cameraControlMessage").textContent = "";
+                      }
+
+                      async function setNightMode(enabled) {
+                          const response = await authorizedPost(
+                              "/api/camera/night-mode", {enabled: enabled}
+                          );
+                          if (!response) return;
+
+                          if (!response.ok) {
+                              document.getElementById("nightModeStatus").textContent =
+                                  "Unable to change Night Mode.";
+                              await loadCameraControls();
+                              return;
+                          }
+
+                          await loadCameraControls();
                       }
 
                       let currentLiveUrl = "";
