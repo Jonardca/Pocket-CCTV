@@ -70,6 +70,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var zoomText: TextView
     private lateinit var focusText: TextView
     private lateinit var focusModeButton: Button
+    private lateinit var nightModeButton: Button
+    private lateinit var nightModeText: TextView
     private lateinit var zoomSeekBar: SeekBar
     private lateinit var focusSeekBar: SeekBar
 
@@ -88,6 +90,7 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     camera = null
                     videoCapture = null
+                    refreshNightModeUi()
                     armButton.isEnabled = false
                     armButton.text = "CCTV STOPPED"
                     modeText.text = "MOTION DETECTION: DISARMED"
@@ -108,6 +111,9 @@ class MainActivity : AppCompatActivity() {
 
             service.startServiceCamera { boundCamera, capture, error ->
                 if (error != null || boundCamera == null || capture == null) {
+                    camera = null
+                    videoCapture = null
+                    refreshNightModeUi()
                     statusText.text = "Camera error: ${error ?: "unknown"}"
                     armButton.isEnabled = false
                     return@startServiceCamera
@@ -117,6 +123,7 @@ class MainActivity : AppCompatActivity() {
                 videoCapture = capture
                 configureZoom(boundCamera)
                 configureManualFocus(boundCamera)
+                refreshNightModeUi()
                 statusText.text = "Camera ready • Standby"
                 armButton.isEnabled = true
             }
@@ -127,6 +134,7 @@ class MainActivity : AppCompatActivity() {
             cctvService = null
             camera = null
             videoCapture = null
+            refreshNightModeUi()
             armButton.isEnabled = false
             statusText.text = "Camera service disconnected"
         }
@@ -165,9 +173,18 @@ class MainActivity : AppCompatActivity() {
     private var manualFocusSupported = false
     private var maxFocusDistance = 0f
     private var manualFocusEnabled = false
+    private var nightModeEnabled = false
+    private var nightModeSupported = false
     private var maxZoom = 1f
 
     private val handler = Handler(Looper.getMainLooper())
+
+    private val nightModeUiRefreshRunnable = object : Runnable {
+        override fun run() {
+            refreshNightModeUi()
+            handler.postDelayed(this, 1000L)
+        }
+    }
 
     private val stopRecordingRunnable = object : Runnable {
         override fun run() {
@@ -263,9 +280,12 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         cctvService?.attachPreview(previewView.surfaceProvider)
+        handler.removeCallbacks(nightModeUiRefreshRunnable)
+        handler.post(nightModeUiRefreshRunnable)
     }
 
     override fun onStop() {
+        handler.removeCallbacks(nightModeUiRefreshRunnable)
         cctvService?.attachPreview(null)
         super.onStop()
     }
@@ -368,6 +388,16 @@ class MainActivity : AppCompatActivity() {
             })
         }
         root.addView(focusSeekBar)
+
+        nightModeText = createLabel("NIGHT MODE: OFF")
+        root.addView(nightModeText)
+
+        nightModeButton = Button(this).apply {
+            text = "ENABLE NIGHT MODE"
+            isEnabled = false
+            setOnClickListener { toggleNightMode() }
+        }
+        root.addView(nightModeButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(46))
 
         modeText = createLabel("MOTION DETECTION: DISARMED")
         root.addView(modeText, LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
@@ -572,6 +602,77 @@ class MainActivity : AppCompatActivity() {
         zoomText.text = "ZOOM: %.1fx / %.1fx".format(minZoom, maxZoom)
 
         boundCamera.cameraControl.setZoomRatio(minZoom)
+    }
+
+    private fun refreshNightModeUi() {
+        val info = cctvService?.cameraControlInfo()
+
+        if (info == null) {
+            nightModeSupported = false
+            nightModeEnabled = false
+            nightModeText.text = "NIGHT MODE: WAITING FOR CAMERA"
+            nightModeButton.text = "ENABLE NIGHT MODE"
+            nightModeButton.isEnabled = false
+            return
+        }
+
+        val available = info.optBoolean("available", false)
+        nightModeSupported = info.optBoolean("nightModeSupported", false)
+        nightModeEnabled = info.optBoolean("nightModeEnabled", false)
+
+        nightModeText.text = when {
+            !available -> "NIGHT MODE: WAITING FOR CAMERA"
+            !nightModeSupported -> "NIGHT MODE: NOT SUPPORTED"
+            nightModeEnabled -> "NIGHT MODE: ON"
+            else -> "NIGHT MODE: OFF"
+        }
+
+        nightModeButton.text = if (nightModeEnabled) {
+            "DISABLE NIGHT MODE"
+        } else {
+            "ENABLE NIGHT MODE"
+        }
+
+        nightModeButton.isEnabled = available && nightModeSupported
+    }
+
+    private fun toggleNightMode() {
+        val service = cctvService
+
+        if (service == null) {
+            statusText.text = "Camera service is not connected"
+            refreshNightModeUi()
+            return
+        }
+
+        val info = service.cameraControlInfo()
+        if (!info.optBoolean("available", false)) {
+            statusText.text = "Camera is not ready"
+            refreshNightModeUi()
+            return
+        }
+
+        if (!info.optBoolean("nightModeSupported", false)) {
+            statusText.text = "Night Mode is not supported by this camera"
+            refreshNightModeUi()
+            return
+        }
+
+        val enabled = !info.optBoolean("nightModeEnabled", false)
+        nightModeButton.isEnabled = false
+
+        if (!service.setNightMode(enabled)) {
+            statusText.text = "Unable to change Night Mode"
+            refreshNightModeUi()
+            return
+        }
+
+        refreshNightModeUi()
+        statusText.text = if (enabled) {
+            "Night Mode enabled"
+        } else {
+            "Night Mode disabled • Normal exposure"
+        }
     }
 
     private fun configureManualFocus(boundCamera: Camera) {
