@@ -5,9 +5,12 @@ import android.Manifest
 import android.content.ComponentName
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.graphics.drawable.GradientDrawable
 import android.graphics.Rect
 import android.graphics.ImageFormat
 import android.graphics.YuvImage
@@ -94,7 +97,7 @@ class MainActivity : AppCompatActivity() {
                     videoCapture = null
                     refreshNightModeUi()
                     armButton.isEnabled = false
-                    armButton.text = "⏻ STOPPED"
+                    armButton.text = "STOPPED"
                     modeText.text = "MOTION DETECTION: DISARMED"
                     modeText.setTextColor(0xFFFFCC66.toInt())
                     statusText.text = "CCTV stopped • Close and reopen app to restart"
@@ -103,7 +106,7 @@ class MainActivity : AppCompatActivity() {
             }
             service.attachPreview(previewView.surfaceProvider)
             refreshServerUi()
-            armButton.text = if (service.isArmed) "⏻ DISARM" else "⏻ ARM"
+            armButton.text = if (service.isArmed) "DISARM" else "ARM"
             modeText.text = if (service.isArmed) {
                 "MOTION DETECTION: ARMED"
             } else {
@@ -298,6 +301,70 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
     }
 
+    private fun roundedBackground(
+        fillColor: Int,
+        strokeColor: Int = Color.TRANSPARENT,
+        radiusDp: Int = 16
+    ): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(fillColor)
+            cornerRadius = dp(radiusDp).toFloat()
+            if (strokeColor != Color.TRANSPARENT) {
+                setStroke(dp(1), strokeColor)
+            }
+        }
+    }
+
+    private fun styleCctvButton(button: Button, primary: Boolean = false) {
+        button.background = roundedBackground(
+            if (primary) Color.rgb(0, 191, 165)
+            else Color.rgb(38, 50, 61),
+            if (primary) Color.rgb(0, 191, 165)
+            else Color.rgb(55, 70, 82),
+            12
+        )
+        button.setTextColor(
+            if (primary) Color.rgb(8, 25, 28)
+            else Color.rgb(242, 245, 247)
+        )
+        button.isAllCaps = false
+        button.textSize = 13f
+        button.minHeight = dp(42)
+        button.setPadding(dp(8), dp(6), dp(8), dp(6))
+        button.stateListAnimator = null
+    }
+
+    private fun setCctvButtonIcon(
+        button: Button,
+        drawableId: Int,
+        primary: Boolean = false
+    ) {
+        val icon = getDrawable(drawableId)?.mutate() ?: return
+        icon.setTint(
+            if (primary) Color.rgb(8, 25, 28)
+            else Color.rgb(0, 191, 165)
+        )
+        button.setCompoundDrawablesWithIntrinsicBounds(icon, null, null, null)
+        button.compoundDrawablePadding = dp(7)
+    }
+
+    private fun styleCctvSeekBar(seekBar: SeekBar) {
+        val teal = Color.rgb(0, 191, 165)
+        seekBar.progressTintList = ColorStateList.valueOf(teal)
+        seekBar.thumbTintList = ColorStateList.valueOf(teal)
+        seekBar.progressBackgroundTintList =
+            ColorStateList.valueOf(Color.rgb(65, 78, 88))
+    }
+
+    private fun styleCctvCard(view: View) {
+        view.background = roundedBackground(
+            Color.rgb(25, 35, 44),
+            Color.rgb(48, 62, 73),
+            18
+        )
+        view.setPadding(dp(10), dp(8), dp(10), dp(8))
+    }
+
     private fun buildInterface() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -339,6 +406,7 @@ class MainActivity : AppCompatActivity() {
 
         cameraControlsPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            styleCctvCard(this)
         }
 
         zoomText = createLabel("ZOOM: 1.0x")
@@ -367,6 +435,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {}
             })
         }
+        styleCctvSeekBar(zoomSeekBar)
         cameraControlsPanel.addView(zoomSeekBar)
 
         focusText = createLabel("FOCUS: AUTO")
@@ -376,6 +445,7 @@ class MainActivity : AppCompatActivity() {
             text = "SWITCH TO MANUAL FOCUS"
             isEnabled = false
             setOnClickListener { toggleFocusMode() }
+            styleCctvButton(this)
         }
         cameraControlsPanel.addView(focusModeButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(40))
 
@@ -399,20 +469,23 @@ class MainActivity : AppCompatActivity() {
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {}
             })
         }
+        styleCctvSeekBar(focusSeekBar)
         cameraControlsPanel.addView(focusSeekBar)
 
         nightModeText = createLabel("NIGHT MODE: OFF")
 
         nightModeButton = Button(this).apply {
-            text = "☾ NIGHT: OFF"
+            text = "NIGHT: OFF"
             textSize = 12f
             isAllCaps = false
             isEnabled = false
             setOnClickListener { toggleNightMode() }
+            styleCctvButton(this, primary = true)
+            setCctvButtonIcon(this, R.drawable.ic_night_mode, primary = true)
         }
 
         cameraControlsToggleButton = Button(this).apply {
-            text = "☷ HIDE CONTROLS"
+            text = "HIDE CONTROLS"
             textSize = 12f
             isAllCaps = false
             setOnClickListener {
@@ -420,15 +493,18 @@ class MainActivity : AppCompatActivity() {
                 cameraControlsPanel.visibility =
                     if (visible) View.GONE else View.VISIBLE
                 text = if (visible) {
-                    "☷ SHOW CONTROLS"
+                    "SHOW CONTROLS"
                 } else {
-                    "☷ HIDE CONTROLS"
+                    "HIDE CONTROLS"
                 }
             }
+            styleCctvButton(this)
+            setCctvButtonIcon(this, R.drawable.ic_controls)
         }
 
         val topButtonRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(3), 0, dp(5))
         }
 
         topButtonRow.addView(
@@ -446,29 +522,44 @@ class MainActivity : AppCompatActivity() {
         root.addView(topButtonRow)
         root.addView(cameraControlsPanel)
 
+        val motionStatusCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            styleCctvCard(this)
+        }
+
         modeText = createLabel("MOTION DETECTION: DISARMED")
-        root.addView(modeText, LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
+        motionStatusCard.addView(modeText, LinearLayout.LayoutParams.MATCH_PARENT, dp(32))
 
         statusText = createLabel("Camera starting...")
-        root.addView(statusText, LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
+        motionStatusCard.addView(statusText, LinearLayout.LayoutParams.MATCH_PARENT, dp(32))
+
+        root.addView(
+            motionStatusCard,
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
 
         armButton = Button(this).apply {
-            text = "⏻ ARM CCTV"
+            text = "ARM CCTV"
             textSize = 11f
             isAllCaps = false
             isEnabled = false
             setOnClickListener { toggleArmed() }
+            styleCctvButton(this, primary = true)
+            setCctvButtonIcon(this, R.drawable.ic_shield_check, primary = true)
         }
 
         val videosButton = Button(this).apply {
-            text = "▣ VIDEOS"
+            text = "VIDEOS"
             textSize = 11f
             isAllCaps = false
             setOnClickListener { showRecordings() }
+            styleCctvButton(this)
+            setCctvButtonIcon(this, R.drawable.ic_recordings)
         }
 
         monitorButton = Button(this).apply {
-            text = "◉ HIDE"
+            text = "HIDE"
             textSize = 11f
             isAllCaps = false
             setOnClickListener {
@@ -477,13 +568,15 @@ class MainActivity : AppCompatActivity() {
                 if (hidden) {
                     previewView.visibility = View.GONE
                     cctvService?.attachPreview(null)
-                    text = "◉ SHOW"
+                    text = "SHOW"
                 } else {
                     previewView.visibility = View.VISIBLE
                     cctvService?.attachPreview(previewView.surfaceProvider)
-                    text = "◉ HIDE"
+                    text = "HIDE"
                 }
             }
+            styleCctvButton(this)
+            setCctvButtonIcon(this, R.drawable.ic_monitor)
         }
 
         val actionButtonRow = LinearLayout(this).apply {
@@ -513,6 +606,11 @@ class MainActivity : AppCompatActivity() {
         val currentServer = cctvServer
         val currentIp = currentServer?.localIpAddress()
 
+        val serverCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            styleCctvCard(this)
+        }
+
         serverStatusText = createLabel(
             if (currentServer != null) {
                 "SERVER: RUNNING • $currentIp:${CctvHttpServer.PORT}"
@@ -520,19 +618,26 @@ class MainActivity : AppCompatActivity() {
                 "SERVER: STOPPED"
             }
         )
-        root.addView(serverStatusText, LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
+        serverCard.addView(serverStatusText, LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
 
         serverPinText = createLabel(
             if (currentServer != null) "Viewer PIN: $serverPin"
             else "Server PIN: Not generated"
         )
-        root.addView(serverPinText, LinearLayout.LayoutParams.MATCH_PARENT, dp(30))
+        serverCard.addView(serverPinText, LinearLayout.LayoutParams.MATCH_PARENT, dp(30))
 
         serverButton = Button(this).apply {
             text = if (currentServer != null) "STOP SERVER" else "START SERVER"
             setOnClickListener { toggleServer() }
+            styleCctvButton(this, primary = currentServer == null)
         }
-        root.addView(serverButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(44))
+        serverCard.addView(serverButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(44))
+
+        root.addView(
+            serverCard,
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
 
         setContentView(root)
     }
@@ -595,8 +700,8 @@ class MainActivity : AppCompatActivity() {
     private fun createLabel(value: String): TextView {
         return TextView(this).apply {
             text = value
-            textSize = 14f
-            setTextColor(0xFFFFFFFF.toInt())
+            textSize = 13f
+            setTextColor(Color.rgb(220, 232, 236))
             gravity = Gravity.CENTER
         }
     }
@@ -693,7 +798,7 @@ class MainActivity : AppCompatActivity() {
             nightModeSupported = false
             nightModeEnabled = false
             nightModeText.text = "NIGHT MODE: WAITING FOR CAMERA"
-            nightModeButton.text = "☾ NIGHT: WAIT"
+            nightModeButton.text = "NIGHT: WAIT"
             nightModeButton.isEnabled = false
             return
         }
@@ -710,10 +815,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         nightModeButton.text = when {
-            !available -> "☾ NIGHT: WAIT"
-            !nightModeSupported -> "☾ NIGHT: N/A"
-            nightModeEnabled -> "☾ NIGHT: ON"
-            else -> "☾ NIGHT: OFF"
+            !available -> "NIGHT: WAIT"
+            !nightModeSupported -> "NIGHT: N/A"
+            nightModeEnabled -> "NIGHT: ON"
+            else -> "NIGHT: OFF"
         }
 
         nightModeButton.isEnabled = available && nightModeSupported
@@ -893,12 +998,12 @@ class MainActivity : AppCompatActivity() {
         service.setArmed(enable)
 
         if (enable) {
-            armButton.text = "⏻ DISARM"
+            armButton.text = "DISARM"
             modeText.text = "MOTION DETECTION: ARMED"
             modeText.setTextColor(0xFF66FF99.toInt())
             statusText.text = service.statusMessage
         } else {
-            armButton.text = "⏻ ARM"
+            armButton.text = "ARM"
             modeText.text = "MOTION DETECTION: DISARMED"
             modeText.setTextColor(0xFFFFCC66.toInt())
             statusText.text = service.statusMessage
