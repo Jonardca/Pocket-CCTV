@@ -16,7 +16,11 @@ import java.util.concurrent.ConcurrentHashMap
 class CctvHttpServer(
     private val context: Context,
     private val recordingsDir: File,
-    private val accessPin: String
+    private val accessPin: String,
+    private val cameraInfoProvider: () -> JSONObject,
+    private val onSetZoom: (Float) -> Boolean,
+    private val onSetFocusMode: (Boolean) -> Boolean,
+    private val onSetFocusProgress: (Int) -> Boolean
 ) : NanoHTTPD(PORT) {
 
     companion object {
@@ -24,9 +28,8 @@ class CctvHttpServer(
     }
 
     private val secureRandom = SecureRandom()
-    private val sessions = ConcurrentHashMap<String, Long>()
+    private val sessions = ConcurrentHashMap<String, Boolean>()
 
-    private val sessionLifetimeMs = 30 * 60 * 1000L
 
     private var failedLoginAttempts = 0
     private var loginLockoutUntil = 0L
@@ -176,12 +179,9 @@ class CctvHttpServer(
             ?.substringAfter(" ")
             ?.trim()
 
-        val expiresAt = suppliedToken?.let { sessions[it] }
-
         if (
             suppliedToken.isNullOrBlank() ||
-            expiresAt == null ||
-            System.currentTimeMillis() >= expiresAt
+            !sessions.containsKey(suppliedToken)
         ) {
             if (!suppliedToken.isNullOrBlank()) {
                 sessions.remove(suppliedToken)
@@ -194,6 +194,59 @@ class CctvHttpServer(
         }
 
         return when (uri) {
+            "/api/camera" -> {
+                if (session.method != Method.GET) {
+                    jsonResponse(
+                        JSONObject().put("error", "Method not allowed"),
+                        Response.Status.METHOD_NOT_ALLOWED
+                    )
+                } else {
+                    jsonResponse(cameraInfoProvider())
+                }
+            }
+
+            "/api/camera/zoom",
+            "/api/camera/focus-mode",
+            "/api/camera/focus" -> {
+                if (session.method != Method.POST) {
+                    jsonResponse(
+                        JSONObject().put("error", "Method not allowed"),
+                        Response.Status.METHOD_NOT_ALLOWED
+                    )
+                } else {
+                    try {
+                        val body = HashMap<String, String>()
+                        session.parseBody(body)
+                        val input = JSONObject(body["postData"] ?: "{}")
+
+                        val success = when (uri) {
+                            "/api/camera/zoom" ->
+                                onSetZoom(input.optDouble("ratio", -1.0).toFloat())
+
+                            "/api/camera/focus-mode" ->
+                                onSetFocusMode(input.optBoolean("enabled", false))
+
+                            else ->
+                                onSetFocusProgress(input.optInt("progress", -1))
+                        }
+
+                        if (success) {
+                            jsonResponse(cameraInfoProvider())
+                        } else {
+                            jsonResponse(
+                                JSONObject().put("error", "Camera control unavailable or rejected"),
+                                Response.Status.BAD_REQUEST
+                            )
+                        }
+                    } catch (_: Exception) {
+                        jsonResponse(
+                            JSONObject().put("error", "Invalid camera control request"),
+                            Response.Status.BAD_REQUEST
+                        )
+                    }
+                }
+            }
+
             "/api/live-frame" -> {
                 val frame = latestLiveFrame
 
@@ -298,7 +351,7 @@ class CctvHttpServer(
             .withoutPadding()
             .encodeToString(bytes)
 
-        sessions[token] = System.currentTimeMillis() + sessionLifetimeMs
+        sessions[token] = true
         return token
     }
 
@@ -380,6 +433,27 @@ class CctvHttpServer(
                         </div>
                         <p id="liveMessage" class="muted">Connecting to camera...</p>
 
+                        <h3>CAMERA CONTROLS</h3>
+                        <div class="item">
+                            <label for="zoomSlider">ZOOM: <span id="zoomValue">1.0x</span></label>
+                            <input id="zoomSlider" type="range" min="1" max="1"
+                                step="0.1" value="1"
+                                oninput="updateZoomLabel(this.value)"
+                                onchange="setZoom(this.value)">
+                        </div>
+                        <div class="item">
+                            <p>FOCUS MODE</p>
+                            <button id="autoFocusButton" onclick="setFocusMode(false)">AUTO FOCUS</button>
+                            <button id="manualFocusButton" onclick="setFocusMode(true)">MANUAL FOCUS</button>
+                            <p id="focusStatus" class="muted">Checking camera...</p>
+                            <label for="focusSlider">MANUAL FOCUS: <span id="focusValue">0</span></label>
+                            <input id="focusSlider" type="range" min="0" max="100"
+                                step="1" value="0"
+                                oninput="updateFocusLabel(this.value)"
+                                onchange="setFocus(this.value)" disabled>
+                        </div>
+                        <p id="cameraControlMessage" class="muted"></p>
+
                         <h3>RECORDINGS</h3>
                         <button onclick="loadRecordings()">REFRESH</button>
                         <div id="recordings"></div>
@@ -420,11 +494,13 @@ class CctvHttpServer(
                             }
 
                             token = data.token;
+                            localStorage.setItem("pocketCctvToken", token);
                             document.getElementById("login").hidden = true;
                             document.getElementById("dashboard").hidden = false;
 
                             await loadStatus();
                             await loadRecordings();
+                          await loadCameraControls();
                             startLiveMonitor();
                         } catch (error) {
                             document.getElementById("message").textContent =
@@ -441,6 +517,7 @@ class CctvHttpServer(
 
                         if (response.status === 401) {
                             token = "";
+                            localStorage.removeItem("pocketCctvToken");
                             document.getElementById("dashboard").hidden = true;
                             document.getElementById("login").hidden = false;
                             document.getElementById("message").textContent =
@@ -451,7 +528,120 @@ class CctvHttpServer(
                         return response;
                     }
 
-                    let currentLiveUrl = "";
+                    async function authorizedPost(path, body) {
+                          const response = await fetch(path, {
+                              method: "POST",
+                              headers: {
+                                  "Authorization": "Bearer " + token,
+                                  "Content-Type": "application/json"
+                              },
+                              body: JSON.stringify(body)
+                          });
+
+                          if (response.status === 401) {
+                              token = "";
+                              localStorage.removeItem("pocketCctvToken");
+                              document.getElementById("dashboard").hidden = true;
+                              document.getElementById("login").hidden = false;
+                              document.getElementById("message").textContent =
+                                  "Session ended. Please log in again.";
+                              return null;
+                          }
+                          return response;
+                      }
+
+                      async function loadCameraControls() {
+                          const response = await authorizedFetch("/api/camera");
+                          if (!response) return;
+
+                          if (!response.ok) {
+                              document.getElementById("cameraControlMessage").textContent =
+                                  "Camera controls unavailable.";
+                              return;
+                          }
+
+                          const data = await response.json();
+                          const zoom = document.getElementById("zoomSlider");
+                          zoom.min = data.minZoom;
+                          zoom.max = data.maxZoom;
+                          zoom.value = data.zoom;
+                          zoom.disabled = !data.available || data.maxZoom <= data.minZoom;
+                          updateZoomLabel(data.zoom);
+
+                          const supported = data.manualFocusSupported;
+                          const manual = data.manualFocusEnabled;
+                          document.getElementById("autoFocusButton").disabled = !data.available;
+                          document.getElementById("manualFocusButton").disabled =
+                              !data.available || !supported;
+
+                          const focus = document.getElementById("focusSlider");
+                          focus.value = data.focusProgress;
+                          focus.disabled = !supported || !manual;
+                          updateFocusLabel(data.focusProgress);
+
+                          document.getElementById("focusStatus").textContent =
+                              !supported ? "Manual focus not supported by this camera." :
+                              manual ? "Manual focus active." : "Auto focus active.";
+
+                          document.getElementById("cameraControlMessage").textContent =
+                              data.available ? "" : "Waiting for camera...";
+                      }
+
+                      function updateZoomLabel(value) {
+                          document.getElementById("zoomValue").textContent =
+                              Number(value).toFixed(1) + "x";
+                      }
+
+                      function updateFocusLabel(value) {
+                          document.getElementById("focusValue").textContent = value;
+                      }
+
+                      async function setZoom(value) {
+                          const response = await authorizedPost(
+                              "/api/camera/zoom", {ratio: Number(value)}
+                          );
+                          if (!response) return;
+                          if (!response.ok) {
+                              document.getElementById("cameraControlMessage").textContent =
+                                  "Unable to change zoom.";
+                              return;
+                          }
+                          const data = await response.json();
+                          document.getElementById("zoomSlider").value = data.zoom;
+                          updateZoomLabel(data.zoom);
+                          document.getElementById("cameraControlMessage").textContent = "";
+                      }
+
+                      async function setFocusMode(enabled) {
+                          const response = await authorizedPost(
+                              "/api/camera/focus-mode", {enabled: enabled}
+                          );
+                          if (!response) return;
+                          if (!response.ok) {
+                              document.getElementById("cameraControlMessage").textContent =
+                                  "Unable to change focus mode.";
+                              return;
+                          }
+                          await loadCameraControls();
+                      }
+
+                      async function setFocus(value) {
+                          const response = await authorizedPost(
+                              "/api/camera/focus", {progress: Number(value)}
+                          );
+                          if (!response) return;
+                          if (!response.ok) {
+                              document.getElementById("cameraControlMessage").textContent =
+                                  "Unable to adjust manual focus.";
+                              return;
+                          }
+                          const data = await response.json();
+                          document.getElementById("focusSlider").value = data.focusProgress;
+                          updateFocusLabel(data.focusProgress);
+                          document.getElementById("cameraControlMessage").textContent = "";
+                      }
+
+                      let currentLiveUrl = "";
 
                     function startLiveMonitor() {
                         liveMonitorLoop();
@@ -656,6 +846,24 @@ class CctvHttpServer(
 
                         document.getElementById("playerSection").hidden = true;
                     }
+
+                    window.addEventListener("load", async () => {
+                        token = localStorage.getItem("pocketCctvToken") || "";
+
+                        if (!token) return;
+
+                        document.getElementById("login").hidden = true;
+                        document.getElementById("dashboard").hidden = false;
+
+                        await loadStatus();
+                        if (!token) return;
+
+                        await loadRecordings();
+                          await loadCameraControls();
+                        if (!token) return;
+
+                        startLiveMonitor();
+                    });
 
                 </script>
             </body>

@@ -7,6 +7,8 @@ import android.content.Context
 import android.os.Binder
 import android.os.Build
 import android.content.Intent
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.LifecycleService
 import android.graphics.Bitmap
@@ -21,6 +23,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import androidx.camera.core.Camera
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
@@ -44,6 +49,7 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import org.json.JSONObject
 
 class CctvService : LifecycleService() {
 
@@ -62,6 +68,7 @@ class CctvService : LifecycleService() {
     private var cameraProvider: ProcessCameraProvider? = null
     private var camera: Camera? = null
     private var cameraPreview: Preview? = null
+    private var pendingSurfaceProvider: Preview.SurfaceProvider? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
     private var stopAfterRecordingFinalizes = false
@@ -97,6 +104,8 @@ class CctvService : LifecycleService() {
     private var manualFocusSupported = false
     private var maxFocusDistance = 0f
     private var manualFocusEnabled = false
+    private var focusProgress = 0
+    private var minZoom = 1f
     private var maxZoom = 1f
 
 
@@ -152,6 +161,7 @@ class CctvService : LifecycleService() {
     }
 
     fun attachPreview(surfaceProvider: Preview.SurfaceProvider?) {
+        pendingSurfaceProvider = surfaceProvider
         cameraPreview?.setSurfaceProvider(surfaceProvider)
     }
 
@@ -172,6 +182,7 @@ class CctvService : LifecycleService() {
 
                 val preview = Preview.Builder().build()
                 cameraPreview = preview
+                preview.setSurfaceProvider(pendingSurfaceProvider)
 
                 val recorder = Recorder.Builder()
                     .setQualitySelector(
@@ -207,6 +218,7 @@ class CctvService : LifecycleService() {
 
                 camera = boundCamera
                 videoCapture = capture
+                configureServiceCameraControls(boundCamera)
 
                 onResult(boundCamera, capture, null)
             } catch (error: Exception) {
@@ -219,6 +231,125 @@ class CctvService : LifecycleService() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+
+    private fun configureServiceCameraControls(boundCamera: Camera) {
+        val zoom = boundCamera.cameraInfo.zoomState.value
+        minZoom = zoom?.minZoomRatio ?: 1f
+        maxZoom = zoom?.maxZoomRatio ?: 1f
+
+        manualFocusEnabled = false
+        focusProgress = 0
+        manualFocusSupported = false
+        maxFocusDistance = 0f
+
+        try {
+            val info = Camera2CameraInfo.from(boundCamera.cameraInfo)
+            maxFocusDistance = info.getCameraCharacteristic(
+                CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE
+            ) ?: 0f
+            manualFocusSupported = maxFocusDistance > 0f
+        } catch (_: Exception) {
+            manualFocusSupported = false
+            maxFocusDistance = 0f
+        }
+
+        boundCamera.cameraControl.setZoomRatio(minZoom)
+    }
+
+    fun cameraControlInfo(): JSONObject {
+        val currentCamera = camera
+        val currentZoom = currentCamera?.cameraInfo?.zoomState?.value?.zoomRatio
+            ?: minZoom
+
+        return JSONObject()
+            .put("available", currentCamera != null)
+            .put("minZoom", minZoom.toDouble())
+            .put("maxZoom", maxZoom.toDouble())
+            .put("zoom", currentZoom.toDouble())
+            .put("manualFocusSupported", manualFocusSupported)
+            .put("manualFocusEnabled", manualFocusEnabled)
+            .put("focusProgress", focusProgress)
+    }
+
+    fun setZoomRatio(ratio: Float): Boolean {
+        val currentCamera = camera ?: return false
+        if (!ratio.isFinite()) return false
+
+        val safeRatio = ratio.coerceIn(minZoom, maxZoom)
+
+        return try {
+            currentCamera.cameraControl.setZoomRatio(safeRatio)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun setManualFocusEnabled(enabled: Boolean): Boolean {
+        val currentCamera = camera ?: return false
+        if (!manualFocusSupported) return false
+
+        return try {
+            val builder = CaptureRequestOptions.Builder()
+
+            if (enabled) {
+                val distance = maxFocusDistance * (focusProgress / 100f)
+                builder
+                    .setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AF_MODE,
+                        CaptureRequest.CONTROL_AF_MODE_OFF
+                    )
+                    .setCaptureRequestOption(
+                        CaptureRequest.LENS_FOCUS_DISTANCE,
+                        distance
+                    )
+            } else {
+                builder.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                )
+            }
+
+            Camera2CameraControl.from(
+                currentCamera.cameraControl
+            ).setCaptureRequestOptions(builder.build())
+
+            manualFocusEnabled = enabled
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun setManualFocusProgress(progress: Int): Boolean {
+        val currentCamera = camera ?: return false
+        if (!manualFocusSupported || !manualFocusEnabled) return false
+
+        val safeProgress = progress.coerceIn(0, 100)
+        val distance = maxFocusDistance * (safeProgress / 100f)
+
+        return try {
+            val options = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    CaptureRequest.CONTROL_AF_MODE_OFF
+                )
+                .setCaptureRequestOption(
+                    CaptureRequest.LENS_FOCUS_DISTANCE,
+                    distance
+                )
+                .build()
+
+            Camera2CameraControl.from(
+                currentCamera.cameraControl
+            ).setCaptureRequestOptions(options)
+
+            focusProgress = safeProgress
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     fun setArmed(enabled: Boolean) {
         isArmed = enabled
@@ -544,7 +675,11 @@ class CctvService : LifecycleService() {
         val newServer = CctvHttpServer(
             applicationContext,
             recordingsDir,
-            pin
+            pin,
+            cameraInfoProvider = { cameraControlInfo() },
+            onSetZoom = { ratio -> setZoomRatio(ratio) },
+            onSetFocusMode = { enabled -> setManualFocusEnabled(enabled) },
+            onSetFocusProgress = { progress -> setManualFocusProgress(progress) }
         )
 
         try {
