@@ -72,6 +72,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var focusModeButton: Button
     private lateinit var nightModeButton: Button
     private lateinit var nightModeText: TextView
+    private lateinit var cameraControlsPanel: LinearLayout
+    private lateinit var cameraControlsToggleButton: Button
     private lateinit var zoomSeekBar: SeekBar
     private lateinit var focusSeekBar: SeekBar
 
@@ -279,7 +281,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        cctvService?.attachPreview(previewView.surfaceProvider)
+        cctvService?.attachPreview(
+            if (previewView.visibility == View.VISIBLE) {
+                previewView.surfaceProvider
+            } else {
+                null
+            }
+        )
         handler.removeCallbacks(nightModeUiRefreshRunnable)
         handler.post(nightModeUiRefreshRunnable)
     }
@@ -329,8 +337,12 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
+        cameraControlsPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
         zoomText = createLabel("ZOOM: 1.0x")
-        root.addView(zoomText)
+        cameraControlsPanel.addView(zoomText)
 
         zoomSeekBar = SeekBar(this).apply {
             max = 10
@@ -355,17 +367,17 @@ class MainActivity : AppCompatActivity() {
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {}
             })
         }
-        root.addView(zoomSeekBar)
+        cameraControlsPanel.addView(zoomSeekBar)
 
         focusText = createLabel("FOCUS: AUTO")
-        root.addView(focusText)
+        cameraControlsPanel.addView(focusText)
 
         focusModeButton = Button(this).apply {
             text = "SWITCH TO MANUAL FOCUS"
             isEnabled = false
             setOnClickListener { toggleFocusMode() }
         }
-        root.addView(focusModeButton)
+        cameraControlsPanel.addView(focusModeButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(40))
 
         focusSeekBar = SeekBar(this).apply {
             max = 100
@@ -387,17 +399,38 @@ class MainActivity : AppCompatActivity() {
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {}
             })
         }
-        root.addView(focusSeekBar)
+        cameraControlsPanel.addView(focusSeekBar)
 
         nightModeText = createLabel("NIGHT MODE: OFF")
-        root.addView(nightModeText)
+        cameraControlsPanel.addView(nightModeText)
 
         nightModeButton = Button(this).apply {
             text = "ENABLE NIGHT MODE"
             isEnabled = false
             setOnClickListener { toggleNightMode() }
         }
-        root.addView(nightModeButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(46))
+        cameraControlsPanel.addView(nightModeButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(40))
+
+        root.addView(cameraControlsPanel)
+
+        cameraControlsToggleButton = Button(this).apply {
+            text = "HIDE CAMERA CONTROLS"
+            setOnClickListener {
+                val visible = cameraControlsPanel.visibility == View.VISIBLE
+                cameraControlsPanel.visibility =
+                    if (visible) View.GONE else View.VISIBLE
+                text = if (visible) {
+                    "SHOW CAMERA CONTROLS"
+                } else {
+                    "HIDE CAMERA CONTROLS"
+                }
+            }
+        }
+        root.addView(
+            cameraControlsToggleButton,
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(40)
+        )
 
         modeText = createLabel("MOTION DETECTION: DISARMED")
         root.addView(modeText, LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
@@ -410,23 +443,31 @@ class MainActivity : AppCompatActivity() {
             isEnabled = false
             setOnClickListener { toggleArmed() }
         }
-        root.addView(armButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(52))
+        root.addView(armButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(44))
 
         val videosButton = Button(this).apply {
             text = "MY CCTV RECORDINGS"
             setOnClickListener { showRecordings() }
         }
-        root.addView(videosButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(48))
+        root.addView(videosButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(44))
 
         monitorButton = Button(this).apply {
             text = "HIDE MONITOR"
             setOnClickListener {
                 val hidden = previewView.visibility == View.VISIBLE
-                previewView.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
-                text = if (hidden) "SHOW MONITOR" else "HIDE MONITOR"
+
+                if (hidden) {
+                    previewView.visibility = View.GONE
+                    cctvService?.attachPreview(null)
+                    text = "SHOW MONITOR"
+                } else {
+                    previewView.visibility = View.VISIBLE
+                    cctvService?.attachPreview(previewView.surfaceProvider)
+                    text = "HIDE MONITOR"
+                }
             }
         }
-        root.addView(monitorButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(46))
+        root.addView(monitorButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(40))
 
         val currentServer = cctvServer
         val currentIp = currentServer?.localIpAddress()
@@ -450,7 +491,7 @@ class MainActivity : AppCompatActivity() {
             text = if (currentServer != null) "STOP SERVER" else "START SERVER"
             setOnClickListener { toggleServer() }
         }
-        root.addView(serverButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(48))
+        root.addView(serverButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(44))
 
         setContentView(root)
     }
