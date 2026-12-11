@@ -94,7 +94,7 @@ class MainActivity : AppCompatActivity() {
                     videoCapture = null
                     refreshNightModeUi()
                     armButton.isEnabled = false
-                    armButton.text = "CCTV STOPPED"
+                    armButton.text = "⏻ STOPPED"
                     modeText.text = "MOTION DETECTION: DISARMED"
                     modeText.setTextColor(0xFFFFCC66.toInt())
                     statusText.text = "CCTV stopped • Close and reopen app to restart"
@@ -103,7 +103,7 @@ class MainActivity : AppCompatActivity() {
             }
             service.attachPreview(previewView.surfaceProvider)
             refreshServerUi()
-            armButton.text = if (service.isArmed) "DISARM CCTV" else "ARM CCTV"
+            armButton.text = if (service.isArmed) "⏻ DISARM" else "⏻ ARM"
             modeText.text = if (service.isArmed) {
                 "MOTION DETECTION: ARMED"
             } else {
@@ -402,35 +402,49 @@ class MainActivity : AppCompatActivity() {
         cameraControlsPanel.addView(focusSeekBar)
 
         nightModeText = createLabel("NIGHT MODE: OFF")
-        cameraControlsPanel.addView(nightModeText)
 
         nightModeButton = Button(this).apply {
-            text = "ENABLE NIGHT MODE"
+            text = "☾ NIGHT: OFF"
+            textSize = 12f
+            isAllCaps = false
             isEnabled = false
             setOnClickListener { toggleNightMode() }
         }
-        cameraControlsPanel.addView(nightModeButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(40))
-
-        root.addView(cameraControlsPanel)
 
         cameraControlsToggleButton = Button(this).apply {
-            text = "HIDE CAMERA CONTROLS"
+            text = "☷ HIDE CONTROLS"
+            textSize = 12f
+            isAllCaps = false
             setOnClickListener {
                 val visible = cameraControlsPanel.visibility == View.VISIBLE
                 cameraControlsPanel.visibility =
                     if (visible) View.GONE else View.VISIBLE
                 text = if (visible) {
-                    "SHOW CAMERA CONTROLS"
+                    "☷ SHOW CONTROLS"
                 } else {
-                    "HIDE CAMERA CONTROLS"
+                    "☷ HIDE CONTROLS"
                 }
             }
         }
-        root.addView(
-            cameraControlsToggleButton,
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(40)
+
+        val topButtonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        topButtonRow.addView(
+            nightModeButton,
+            LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                setMargins(2, 0, 2, 0)
+            }
         )
+        topButtonRow.addView(
+            cameraControlsToggleButton,
+            LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                setMargins(2, 0, 2, 0)
+            }
+        )
+        root.addView(topButtonRow)
+        root.addView(cameraControlsPanel)
 
         modeText = createLabel("MOTION DETECTION: DISARMED")
         root.addView(modeText, LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
@@ -439,35 +453,62 @@ class MainActivity : AppCompatActivity() {
         root.addView(statusText, LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
 
         armButton = Button(this).apply {
-            text = "ARM CCTV"
+            text = "⏻ ARM CCTV"
+            textSize = 11f
+            isAllCaps = false
             isEnabled = false
             setOnClickListener { toggleArmed() }
         }
-        root.addView(armButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(44))
 
         val videosButton = Button(this).apply {
-            text = "MY CCTV RECORDINGS"
+            text = "▣ VIDEOS"
+            textSize = 11f
+            isAllCaps = false
             setOnClickListener { showRecordings() }
         }
-        root.addView(videosButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(44))
 
         monitorButton = Button(this).apply {
-            text = "HIDE MONITOR"
+            text = "◉ HIDE"
+            textSize = 11f
+            isAllCaps = false
             setOnClickListener {
                 val hidden = previewView.visibility == View.VISIBLE
 
                 if (hidden) {
                     previewView.visibility = View.GONE
                     cctvService?.attachPreview(null)
-                    text = "SHOW MONITOR"
+                    text = "◉ SHOW"
                 } else {
                     previewView.visibility = View.VISIBLE
                     cctvService?.attachPreview(previewView.surfaceProvider)
-                    text = "HIDE MONITOR"
+                    text = "◉ HIDE"
                 }
             }
         }
-        root.addView(monitorButton, LinearLayout.LayoutParams.MATCH_PARENT, dp(40))
+
+        val actionButtonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        actionButtonRow.addView(
+            armButton,
+            LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                setMargins(2, 0, 2, 0)
+            }
+        )
+        actionButtonRow.addView(
+            videosButton,
+            LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                setMargins(2, 0, 2, 0)
+            }
+        )
+        actionButtonRow.addView(
+            monitorButton,
+            LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                setMargins(2, 0, 2, 0)
+            }
+        )
+        root.addView(actionButtonRow)
 
         val currentServer = cctvServer
         val currentIp = currentServer?.localIpAddress()
@@ -652,7 +693,7 @@ class MainActivity : AppCompatActivity() {
             nightModeSupported = false
             nightModeEnabled = false
             nightModeText.text = "NIGHT MODE: WAITING FOR CAMERA"
-            nightModeButton.text = "ENABLE NIGHT MODE"
+            nightModeButton.text = "☾ NIGHT: WAIT"
             nightModeButton.isEnabled = false
             return
         }
@@ -668,10 +709,11 @@ class MainActivity : AppCompatActivity() {
             else -> "NIGHT MODE: OFF"
         }
 
-        nightModeButton.text = if (nightModeEnabled) {
-            "DISABLE NIGHT MODE"
-        } else {
-            "ENABLE NIGHT MODE"
+        nightModeButton.text = when {
+            !available -> "☾ NIGHT: WAIT"
+            !nightModeSupported -> "☾ NIGHT: N/A"
+            nightModeEnabled -> "☾ NIGHT: ON"
+            else -> "☾ NIGHT: OFF"
         }
 
         nightModeButton.isEnabled = available && nightModeSupported
@@ -851,12 +893,12 @@ class MainActivity : AppCompatActivity() {
         service.setArmed(enable)
 
         if (enable) {
-            armButton.text = "DISARM CCTV"
+            armButton.text = "⏻ DISARM"
             modeText.text = "MOTION DETECTION: ARMED"
             modeText.setTextColor(0xFF66FF99.toInt())
             statusText.text = service.statusMessage
         } else {
-            armButton.text = "ARM CCTV"
+            armButton.text = "⏻ ARM"
             modeText.text = "MOTION DETECTION: DISARMED"
             modeText.setTextColor(0xFFFFCC66.toInt())
             statusText.text = service.statusMessage
