@@ -112,7 +112,13 @@ class CctvService : LifecycleService() {
     @Volatile
     private var nightModeSupported = false
     @Volatile
+    private var minExposureCompensationIndex = 0
+    @Volatile
     private var maxExposureCompensationIndex = 0
+    @Volatile
+    private var exposureCompensationStep = 0.0
+    @Volatile
+    private var currentExposureCompensationIndex = 0
     @Volatile
     private var nightModeEnabled = false
     private val nightModeRequestId = java.util.concurrent.atomic.AtomicLong(0L)
@@ -248,17 +254,32 @@ class CctvService : LifecycleService() {
             val exposureRange = exposureState.exposureCompensationRange
             val exposureStep = exposureState.exposureCompensationStep
 
+            minExposureCompensationIndex = exposureRange.lower
             maxExposureCompensationIndex = exposureRange.upper
+
+            exposureCompensationStep =
+                if (exposureStep.denominator > 0) {
+                    exposureStep.numerator.toDouble() /
+                        exposureStep.denominator.toDouble()
+                } else {
+                    0.0
+                }
+
+            currentExposureCompensationIndex =
+                exposureState.exposureCompensationIndex
+
             nightModeSupported =
                 maxExposureCompensationIndex > 0 &&
-                exposureStep.numerator > 0 &&
-                exposureStep.denominator > 0
+                exposureCompensationStep > 0.0
         } catch (_: Exception) {
             nightModeSupported = false
+            minExposureCompensationIndex = 0
             maxExposureCompensationIndex = 0
+            exposureCompensationStep = 0.0
+            currentExposureCompensationIndex = 0
         }
 
-        nightModeEnabled = false
+        nightModeEnabled = currentExposureCompensationIndex > 0
 
         val zoom = boundCamera.cameraInfo.zoomState.value
         minZoom = zoom?.minZoomRatio ?: 1f
@@ -298,7 +319,14 @@ class CctvService : LifecycleService() {
             .put("focusProgress", focusProgress)
             .put("nightModeSupported", nightModeSupported)
             .put("nightModeEnabled", nightModeEnabled)
+            .put("minExposureCompensationIndex", minExposureCompensationIndex)
             .put("maxExposureCompensationIndex", maxExposureCompensationIndex)
+            .put("exposureCompensationStep", exposureCompensationStep)
+            .put("currentExposureCompensationIndex", currentExposureCompensationIndex)
+            .put(
+                "currentExposureCompensationEV",
+                currentExposureCompensationIndex * exposureCompensationStep
+            )
     }
 
     fun setNightMode(enabled: Boolean): Boolean {
@@ -307,21 +335,12 @@ class CctvService : LifecycleService() {
         if (enabled && !nightModeSupported) return false
 
         val targetIndex = if (enabled) {
-            try {
-                val step = currentCamera.cameraInfo.exposureState
-                    .exposureCompensationStep
-                val stepValue =
-                    step.numerator.toDouble() / step.denominator.toDouble()
+            if (exposureCompensationStep <= 0.0) return false
 
-                if (stepValue <= 0.0) return false
-
-                kotlin.math.ceil(1.0 / stepValue)
-                    .toInt()
-                    .coerceAtLeast(1)
-                    .coerceAtMost(maxExposureCompensationIndex)
-            } catch (_: Exception) {
-                return false
-            }
+            kotlin.math.ceil(1.0 / exposureCompensationStep)
+                .toInt()
+                .coerceAtLeast(1)
+                .coerceAtMost(maxExposureCompensationIndex)
         } else {
             0
         }
@@ -330,15 +349,23 @@ class CctvService : LifecycleService() {
             val future = currentCamera.cameraControl
                 .setExposureCompensationIndex(targetIndex)
 
-            nightModeEnabled = enabled
-
             future.addListener({
                 if (requestId == nightModeRequestId.get()) {
                     try {
                         val appliedIndex = future.get()
+                        currentExposureCompensationIndex = appliedIndex
                         nightModeEnabled = appliedIndex > 0
                     } catch (_: Exception) {
-                        nightModeEnabled = false
+                        try {
+                            val actualIndex = currentCamera.cameraInfo
+                                .exposureState.exposureCompensationIndex
+
+                            currentExposureCompensationIndex = actualIndex
+                            nightModeEnabled = actualIndex > 0
+                        } catch (_: Exception) {
+                            nightModeEnabled =
+                                currentExposureCompensationIndex > 0
+                        }
                     }
                 }
             }, ContextCompat.getMainExecutor(this))
@@ -346,7 +373,16 @@ class CctvService : LifecycleService() {
             true
         } catch (_: Exception) {
             if (requestId == nightModeRequestId.get()) {
-                nightModeEnabled = false
+                try {
+                    val actualIndex = currentCamera.cameraInfo
+                        .exposureState.exposureCompensationIndex
+
+                    currentExposureCompensationIndex = actualIndex
+                    nightModeEnabled = actualIndex > 0
+                } catch (_: Exception) {
+                    nightModeEnabled =
+                        currentExposureCompensationIndex > 0
+                }
             }
             false
         }
