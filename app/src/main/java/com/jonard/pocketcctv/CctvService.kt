@@ -83,6 +83,13 @@ class CctvService : LifecycleService() {
 
     private var serverPin = ""
 
+    // Internet remote-monitoring state.
+    @Volatile
+    private var remoteWebRtc: RemoteWebRtc? = null
+
+    @Volatile
+    private var remoteStatus = "Remote monitoring stopped"
+
     // Motion detection state.
     @Volatile
     private var lastMotionTime = 0L
@@ -605,6 +612,7 @@ class CctvService : LifecycleService() {
     private fun analyzeMotion(image: ImageProxy) {
         try {
             publishLiveFrame(image)
+            remoteWebRtc?.pushFrame(image)
 
             if (!isArmed) {
                 previousFrame = null
@@ -837,6 +845,36 @@ class CctvService : LifecycleService() {
         return "http://${server.localIpAddress()}:${CctvHttpServer.PORT}"
     }
 
+    fun startRemoteMonitoring(): String {
+        val existing = remoteWebRtc
+        if (existing != null && existing.isRunning()) {
+            return existing.roomId
+        }
+
+        val remote = RemoteWebRtc(applicationContext) { status ->
+            handler.post {
+                remoteStatus = status
+            }
+        }
+
+        remoteWebRtc = remote
+        remoteStatus = "Starting remote monitoring"
+        remote.start()
+
+        return remote.roomId
+    }
+
+    fun stopRemoteMonitoring() {
+        val remote = remoteWebRtc
+        remoteWebRtc = null
+        remote?.stop()
+        remoteStatus = "Remote monitoring stopped"
+    }
+
+    fun getRemoteStatus(): String = remoteStatus
+
+    fun getRemoteRoomId(): String? = remoteWebRtc?.roomId
+
     private fun updateServerState() {
         cctvServer?.updateStatus(isRecording, isArmed)
     }
@@ -844,6 +882,8 @@ class CctvService : LifecycleService() {
     private fun finishServiceStop() {
         if (serviceStopFinished) return
         serviceStopFinished = true
+
+        stopRemoteMonitoring()
 
         try {
             cameraProvider?.unbindAll()
@@ -860,6 +900,7 @@ class CctvService : LifecycleService() {
 
     override fun onDestroy() {
         isArmed = false
+        stopRemoteMonitoring()
         handler.removeCallbacksAndMessages(null)
 
         try {
@@ -883,6 +924,7 @@ class CctvService : LifecycleService() {
 
         if (intent?.action == ACTION_STOP) {
             isArmed = false
+            stopRemoteMonitoring()
             stopAfterRecordingFinalizes = true
             handler.removeCallbacksAndMessages(null)
             previousFrame = null
