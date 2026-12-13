@@ -55,4 +55,5 @@ dependencies {
     implementation "androidx.camera:camera-view:${camerax_version}"
 
     implementation 'org.nanohttpd:nanohttpd:2.3.1'
+    implementation 'io.github.webrtc-sdk:android:150.7871.10'
 }
