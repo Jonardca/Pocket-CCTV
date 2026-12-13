@@ -868,15 +868,26 @@ class CctvService : LifecycleService() {
         return "http://${server.localIpAddress()}:${CctvHttpServer.PORT}"
     }
 
+    @Synchronized
     fun startRemoteMonitoring(): String {
         val existing = remoteWebRtc
+
         if (existing != null && existing.isRunning()) {
             return existing.roomId
         }
 
-        val remote = RemoteWebRtc(applicationContext) { status ->
+        if (existing != null) {
+            remoteWebRtc = null
+            existing.stop()
+        }
+
+        lateinit var remote: RemoteWebRtc
+
+        remote = RemoteWebRtc(applicationContext) { status ->
             handler.post {
-                remoteStatus = status
+                if (remoteWebRtc === remote) {
+                    remoteStatus = status
+                }
             }
         }
 
@@ -887,6 +898,7 @@ class CctvService : LifecycleService() {
         return remote.roomId
     }
 
+    @Synchronized
     fun stopRemoteMonitoring() {
         val remote = remoteWebRtc
         remoteWebRtc = null
