@@ -787,16 +787,40 @@ class CctvService : LifecycleService() {
         }
     }
 
+    @Synchronized
+    private fun getOrCreateServerPin(): String {
+        val prefs = getSharedPreferences(
+            "pocket_cctv_remote",
+            Context.MODE_PRIVATE
+        )
+
+        val existing = prefs.getString("access_pin", null)
+
+        if (existing != null && existing.matches(Regex("\\d{6}"))) {
+            serverPin = existing
+            return existing
+        }
+
+        val generated = String.format(
+            Locale.US,
+            "%06d",
+            java.security.SecureRandom().nextInt(1_000_000)
+        )
+
+        if (!prefs.edit().putString("access_pin", generated).commit()) {
+            throw IllegalStateException("Unable to save CCTV access PIN")
+        }
+
+        serverPin = generated
+        return generated
+    }
+
     fun startHttpServer(): String {
         cctvServer?.let {
             return "http://${it.localIpAddress()}:${CctvHttpServer.PORT}"
         }
 
-        val pin = String.format(
-            Locale.US,
-            "%06d",
-            java.security.SecureRandom().nextInt(1_000_000)
-        )
+        val pin = getOrCreateServerPin()
 
         val newServer = CctvHttpServer(
             applicationContext,
@@ -828,7 +852,6 @@ class CctvService : LifecycleService() {
     fun stopHttpServer() {
         val server = cctvServer ?: return
         cctvServer = null
-        serverPin = ""
 
         try {
             server.clearLiveFrame()
