@@ -28,7 +28,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class RemoteWebRtc(
     context: Context,
-    private val onStatus: (String) -> Unit
+    private val onStatus: (String) -> Unit,
+    private val onViewerRequest: () -> Unit
 ) {
     companion object {
         private const val WORKER =
@@ -82,6 +83,9 @@ class RemoteWebRtc(
     private val pendingIce = mutableListOf<IceCandidate>()
 
     @Volatile
+    private var approvalPending = false
+
+    @Volatile
     private var running = false
 
     @Volatile
@@ -127,6 +131,7 @@ class RemoteWebRtc(
                         code: Int,
                         reason: String
                     ) {
+                        approvalPending = false
                         viewerConnected = false
                         closePeer()
                         if (running) onStatus("Signaling disconnected")
@@ -137,6 +142,7 @@ class RemoteWebRtc(
                         error: Throwable,
                         response: Response?
                     ) {
+                        approvalPending = false
                         viewerConnected = false
                         closePeer()
                         if (running) {
@@ -187,23 +193,27 @@ class RemoteWebRtc(
             val json = JSONObject(message)
 
             when (json.optString("type")) {
-                "peer-ready" -> {
-                    viewerConnected = true
-                    onStatus("Viewer connected; negotiating video")
+                "viewer-request" -> {
+                    approvalPending = true
+                    viewerConnected = false
+                    onStatus("Remote viewer requesting access")
+                    onViewerRequest()
                 }
-
                 "peer-left" -> {
+                    approvalPending = false
                     viewerConnected = false
                     closePeer()
                     onStatus("Viewer disconnected")
                 }
 
                 "offer" -> {
+                    if (!viewerConnected) return
                     val sdp = json.optString("sdp")
                     if (sdp.isNotBlank()) handleOffer(sdp)
                 }
 
                 "ice" -> {
+                    if (!viewerConnected) return
                     val candidateJson = json.optJSONObject("candidate")
                         ?: return
 
@@ -384,6 +394,27 @@ class RemoteWebRtc(
         )
     }
 
+    fun respondToViewerRequest(approved: Boolean) {
+        if (!running || !approvalPending) return
+
+        approvalPending = false
+
+        sendSignal(
+            JSONObject()
+                .put("type", "approval")
+                .put("approved", approved)
+        )
+
+        viewerConnected = approved
+
+        if (approved) {
+            onStatus("Viewer approved; waiting for video")
+        } else {
+            closePeer()
+            onStatus("Remote viewer denied")
+        }
+    }
+
     private fun sendSignal(json: JSONObject) {
         val currentSocket = socket
         if (running && currentSocket != null) {
@@ -473,6 +504,7 @@ class RemoteWebRtc(
     fun stop() {
         running = false
         viewerConnected = false
+        approvalPending = false
 
         try {
             socket?.close(1000, "Device stopped")

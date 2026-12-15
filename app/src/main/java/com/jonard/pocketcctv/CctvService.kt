@@ -60,6 +60,8 @@ class CctvService : LifecycleService() {
     private val localBinder = LocalBinder()
 
     var onServiceStopped: (() -> Unit)? = null
+    var onRemoteViewerRequest: (() -> Unit)? = null
+    var onRemoteViewerRequestExpired: (() -> Unit)? = null
 
     // CameraX resources owned by this foreground service.
     private lateinit var cameraExecutor: ExecutorService
@@ -89,6 +91,12 @@ class CctvService : LifecycleService() {
 
     @Volatile
     private var remoteStatus = "Remote monitoring stopped"
+
+    @Volatile
+    private var remoteApprovalPending = false
+
+    @Volatile
+    private var remoteApprovalRequestId = 0L
 
     // Motion detection state.
     @Volatile
@@ -164,7 +172,12 @@ class CctvService : LifecycleService() {
 
     companion object {
         const val CHANNEL_ID = "pocket_cctv_service"
+        const val APPROVAL_CHANNEL_ID = "pocket_cctv_remote_approval"
+        const val APPROVAL_NOTIFICATION_ID = 1002
         const val ACTION_STOP = "com.jonard.pocketcctv.STOP"
+        const val ACTION_APPROVE_VIEWER = "com.jonard.pocketcctv.APPROVE_VIEWER"
+        const val ACTION_DENY_VIEWER = "com.jonard.pocketcctv.DENY_VIEWER"
+        const val EXTRA_APPROVAL_REQUEST_ID = "approval_request_id"
         const val NOTIFICATION_ID = 1001
 
         private const val STOP_DELAY_MS = 5000L
@@ -883,13 +896,50 @@ class CctvService : LifecycleService() {
 
         lateinit var remote: RemoteWebRtc
 
-        remote = RemoteWebRtc(applicationContext) { status ->
-            handler.post {
-                if (remoteWebRtc === remote) {
-                    remoteStatus = status
+        remote = RemoteWebRtc(
+            applicationContext,
+            onStatus = { status ->
+                handler.post {
+                    if (remoteWebRtc === remote) {
+                        remoteStatus = status
+
+                        val requestEnded =
+                            status == "Signaling disconnected" ||
+                            status == "Viewer disconnected" ||
+                            status.startsWith("Connection error:")
+
+                        if (remoteApprovalPending && requestEnded) {
+                            remoteApprovalPending = false
+                            handler.removeCallbacks(remoteApprovalTimeout)
+
+                            val manager =
+                                getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                            manager.cancel(APPROVAL_NOTIFICATION_ID)
+
+                            showRunningNotification()
+                            onRemoteViewerRequestExpired?.invoke()
+                        }
+                    }
+                }
+            },
+            onViewerRequest = {
+                handler.post {
+                    if (remoteWebRtc === remote) {
+                        remoteApprovalPending = true
+                        remoteApprovalRequestId = SystemClock.elapsedRealtime()
+                        handler.removeCallbacks(remoteApprovalTimeout)
+                        handler.postDelayed(remoteApprovalTimeout, 30_000L)
+
+                        val callback = onRemoteViewerRequest
+                        if (callback != null) {
+                            callback.invoke()
+                        } else {
+                            showRemoteViewerApprovalNotification()
+                        }
+                    }
                 }
             }
-        }
+        )
 
         remoteWebRtc = remote
         remoteStatus = "Starting remote monitoring"
@@ -900,10 +950,127 @@ class CctvService : LifecycleService() {
 
     @Synchronized
     fun stopRemoteMonitoring() {
+        handler.removeCallbacks(remoteApprovalTimeout)
+
+        val hadPendingApproval = remoteApprovalPending
+        remoteApprovalPending = false
+
+        val manager =
+            getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.cancel(APPROVAL_NOTIFICATION_ID)
+
+        if (hadPendingApproval) {
+            onRemoteViewerRequestExpired?.invoke()
+        }
+
         val remote = remoteWebRtc
         remoteWebRtc = null
         remote?.stop()
         remoteStatus = "Remote monitoring stopped"
+    }
+
+    fun respondToRemoteViewer(approved: Boolean) {
+        if (!remoteApprovalPending) return
+
+        remoteApprovalPending = false
+        handler.removeCallbacks(remoteApprovalTimeout)
+        remoteWebRtc?.respondToViewerRequest(approved)
+        showRunningNotification()
+    }
+
+    fun showRemoteViewerApprovalNotification() {
+        if (!remoteApprovalPending) return
+
+        val requestId = remoteApprovalRequestId
+
+        fun approvalPendingIntent(action: String, requestCode: Int): PendingIntent {
+            val intent = Intent(this, CctvService::class.java).apply {
+                this.action = action
+                putExtra(EXTRA_APPROVAL_REQUEST_ID, requestId)
+            }
+
+            intent.data = android.net.Uri.parse(
+                "pocketcctv://remote-approval/$requestId/$action"
+            )
+
+            return PendingIntent.getService(
+                this,
+                requestCode,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        val notification = NotificationCompat.Builder(this, APPROVAL_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setContentTitle("Remote viewer request")
+            .setContentText("A browser is requesting access to your camera.")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setOngoing(true)
+            .setTimeoutAfter(30_000L)
+            .addAction(
+                android.R.drawable.ic_menu_view,
+                "Allow",
+                approvalPendingIntent(ACTION_APPROVE_VIEWER, 1101)
+            )
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Deny",
+                approvalPendingIntent(ACTION_DENY_VIEWER, 1102)
+            )
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Stop CCTV",
+                stopServicePendingIntent()
+            )
+            .build()
+
+        val manager =
+            getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(APPROVAL_NOTIFICATION_ID, notification)
+    }
+
+    private val remoteApprovalTimeout = Runnable {
+        if (remoteApprovalPending) {
+            remoteApprovalPending = false
+            remoteWebRtc?.respondToViewerRequest(false)
+            showRunningNotification()
+            onRemoteViewerRequestExpired?.invoke()
+        }
+    }
+
+    private fun stopServicePendingIntent(): PendingIntent {
+        val intent = Intent(this, CctvService::class.java).apply {
+            action = ACTION_STOP
+        }
+
+        return PendingIntent.getService(
+            this,
+            1002,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun buildRunningNotification() =
+        NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setContentTitle("Pocket CCTV is running")
+            .setContentText("Camera monitoring service is active")
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOngoing(true)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "Stop CCTV",
+                stopServicePendingIntent()
+            )
+            .build()
+
+    private fun showRunningNotification() {
+        val manager =
+            getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.cancel(APPROVAL_NOTIFICATION_ID)
+        manager.notify(NOTIFICATION_ID, buildRunningNotification())
     }
 
     fun getRemoteStatus(): String = remoteStatus
@@ -957,6 +1124,22 @@ class CctvService : LifecycleService() {
     ): Int {
         super.onStartCommand(intent, flags, startId)
 
+        if (
+            intent?.action == ACTION_APPROVE_VIEWER ||
+            intent?.action == ACTION_DENY_VIEWER
+        ) {
+            val requestId = intent.getLongExtra(EXTRA_APPROVAL_REQUEST_ID, -1L)
+
+            if (
+                remoteApprovalPending &&
+                requestId == remoteApprovalRequestId
+            ) {
+                respondToRemoteViewer(intent.action == ACTION_APPROVE_VIEWER)
+            }
+
+            return START_STICKY
+        }
+
         if (intent?.action == ACTION_STOP) {
             isArmed = false
             stopRemoteMonitoring()
@@ -985,31 +1168,7 @@ class CctvService : LifecycleService() {
             return START_NOT_STICKY
         }
 
-        val stopIntent = Intent(this, CctvService::class.java).apply {
-            action = ACTION_STOP
-        }
-
-        val stopPendingIntent = PendingIntent.getService(
-            this,
-            1002,
-            stopIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("Pocket CCTV is running")
-            .setContentText("Camera monitoring service is active")
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setOngoing(true)
-            .addAction(
-                android.R.drawable.ic_menu_close_clear_cancel,
-                "Stop CCTV",
-                stopPendingIntent
-            )
-            .build()
-
-        startForeground(NOTIFICATION_ID, notification)
+        startForeground(NOTIFICATION_ID, buildRunningNotification())
 
         return START_STICKY
     }
@@ -1022,10 +1181,19 @@ class CctvService : LifecycleService() {
                 NotificationManager.IMPORTANCE_LOW
             )
 
+            val approvalChannel = NotificationChannel(
+                APPROVAL_CHANNEL_ID,
+                "Remote viewer approval",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Allow or deny remote camera viewing requests"
+            }
+
             val manager =
                 getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
             manager.createNotificationChannel(channel)
+            manager.createNotificationChannel(approvalChannel)
         }
     }
 }

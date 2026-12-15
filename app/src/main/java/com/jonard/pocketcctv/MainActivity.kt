@@ -36,6 +36,7 @@ import android.widget.TextView
 import android.widget.Toast
 import android.widget.VideoView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AlertDialog
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.CaptureRequestOptions
@@ -85,12 +86,45 @@ class MainActivity : AppCompatActivity() {
     private var cctvService: CctvService? = null
     private var serviceBound = false
     private var serviceStartRequested = false
+    @Volatile private var activityResumed = false
+    private var viewerApprovalDialog: AlertDialog? = null
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val localBinder = binder as? CctvService.LocalBinder ?: return
             val service = localBinder.getService()
             cctvService = service
+            service.onRemoteViewerRequestExpired = {
+                runOnUiThread {
+                    viewerApprovalDialog?.dismiss()
+                    viewerApprovalDialog = null
+                }
+            }
+            service.onRemoteViewerRequest = {
+                if (
+                    activityResumed &&
+                    !isFinishing &&
+                    !isDestroyed
+                ) {
+                    viewerApprovalDialog?.dismiss()
+                    viewerApprovalDialog = AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Remote viewer request")
+                        .setMessage("A browser is requesting access to your Pocket-CCTV camera. Allow this connection?")
+                        .setCancelable(false)
+                        .setPositiveButton("Allow") { _, _ ->
+                            viewerApprovalDialog = null
+                            service.respondToRemoteViewer(true)
+                        }
+                        .setNegativeButton("Deny") { _, _ ->
+                            viewerApprovalDialog = null
+                            service.respondToRemoteViewer(false)
+                        }
+                        .create()
+                        .also { it.show() }
+                } else {
+                    service.showRemoteViewerApprovalNotification()
+                }
+            }
             service.onServiceStopped = {
                 runOnUiThread {
                     camera = null
@@ -135,6 +169,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            viewerApprovalDialog?.dismiss()
+            viewerApprovalDialog = null
+            cctvService?.onRemoteViewerRequest = null
+            cctvService?.onRemoteViewerRequestExpired = null
             cctvService?.onServiceStopped = null
             cctvService = null
             camera = null
@@ -1449,6 +1487,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        activityResumed = true
+    }
+
+    override fun onPause() {
+        activityResumed = false
+        viewerApprovalDialog?.let { dialog ->
+            viewerApprovalDialog = null
+            dialog.dismiss()
+            cctvService?.showRemoteViewerApprovalNotification()
+        }
+        super.onPause()
+    }
+
     override fun onDestroy() {
         if (serviceBound) {
             cctvService?.attachPreview(null)
@@ -1456,6 +1509,10 @@ class MainActivity : AppCompatActivity() {
             serviceBound = false
         }
 
+        viewerApprovalDialog?.dismiss()
+        viewerApprovalDialog = null
+        cctvService?.onRemoteViewerRequest = null
+        cctvService?.onRemoteViewerRequestExpired = null
         cctvService?.onServiceStopped = null
         cctvService = null
         cameraExecutor.shutdown()
