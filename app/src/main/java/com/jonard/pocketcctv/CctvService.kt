@@ -801,18 +801,11 @@ class CctvService : LifecycleService() {
     }
 
     @Synchronized
-    private fun getOrCreateServerPin(): String {
+    private fun generateNewServerPin(): String {
         val prefs = getSharedPreferences(
             "pocket_cctv_remote",
             Context.MODE_PRIVATE
         )
-
-        val existing = prefs.getString("access_pin", null)
-
-        if (existing != null && existing.matches(Regex("\\d{6}"))) {
-            serverPin = existing
-            return existing
-        }
 
         val generated = String.format(
             Locale.US,
@@ -833,7 +826,7 @@ class CctvService : LifecycleService() {
             return "http://${it.localIpAddress()}:${CctvHttpServer.PORT}"
         }
 
-        val pin = getOrCreateServerPin()
+        val pin = generateNewServerPin()
 
         val newServer = CctvHttpServer(
             applicationContext,
