@@ -823,6 +823,12 @@ class CctvService : LifecycleService() {
 
     fun startHttpServer(): String {
         cctvServer?.let {
+            try {
+                startRemoteMonitoring()
+            } catch (error: Exception) {
+                remoteStatus = "Remote startup failed: ${error.localizedMessage ?: "unknown error"}"
+            }
+
             return "http://${it.localIpAddress()}:${CctvHttpServer.PORT}"
         }
 
@@ -845,6 +851,12 @@ class CctvService : LifecycleService() {
             serverPin = pin
             updateServerState()
 
+            try {
+                startRemoteMonitoring()
+            } catch (error: Exception) {
+                remoteStatus = "Remote startup failed: ${error.localizedMessage ?: "unknown error"}"
+            }
+
             return "http://${newServer.localIpAddress()}:${CctvHttpServer.PORT}"
         } catch (error: Exception) {
             try {
@@ -856,6 +868,8 @@ class CctvService : LifecycleService() {
     }
 
     fun stopHttpServer() {
+        stopRemoteMonitoring()
+
         val server = cctvServer ?: return
         cctvServer = null
 
@@ -887,10 +901,14 @@ class CctvService : LifecycleService() {
             existing.stop()
         }
 
+        val activeServer = cctvServer
+            ?: throw IllegalStateException("Start the CCTV server before remote monitoring")
+
         lateinit var remote: RemoteWebRtc
 
         remote = RemoteWebRtc(
             applicationContext,
+            activeServer,
             onStatus = { status ->
                 handler.post {
                     if (remoteWebRtc === remote) {

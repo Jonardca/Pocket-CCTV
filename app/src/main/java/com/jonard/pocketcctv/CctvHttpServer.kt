@@ -359,6 +359,193 @@ class CctvHttpServer(
         }
     }
 
+    /**
+     * Handles JSON API requests received through the remote WebRTC DataChannel.
+     * Uses the same PIN verification and session store as the LAN HTTP viewer.
+     *
+     * Result format:
+     * {
+     *   "status": HTTP-like status code,
+     *   "body": { ... response JSON ... }
+     * }
+     */
+    fun handleRemoteApiRequest(
+        method: String,
+        path: String,
+        suppliedToken: String?,
+        input: JSONObject
+    ): JSONObject {
+        fun result(status: Int, body: JSONObject): JSONObject {
+            return JSONObject()
+                .put("status", status)
+                .put("body", body)
+        }
+
+        val requestMethod = method.uppercase()
+        val requestPath = path.substringBefore("?")
+
+        if (requestPath == "/api/login" && requestMethod == "POST") {
+            val pin = input.optString("pin")
+
+            return if (verifyPin(pin)) {
+                result(
+                    200,
+                    JSONObject()
+                        .put("success", true)
+                        .put("token", createSessionToken())
+                )
+            } else {
+                result(
+                    401,
+                    JSONObject()
+                        .put("success", false)
+                        .put("message", "Invalid PIN")
+                )
+            }
+        }
+
+        if (
+            suppliedToken.isNullOrBlank() ||
+            !sessions.containsKey(suppliedToken)
+        ) {
+            if (!suppliedToken.isNullOrBlank()) {
+                sessions.remove(suppliedToken)
+            }
+
+            return result(
+                401,
+                JSONObject().put("error", "Unauthorized")
+            )
+        }
+
+        return when (requestPath) {
+            "/api/camera" -> {
+                if (requestMethod != "GET") {
+                    result(405, JSONObject().put("error", "Method not allowed"))
+                } else {
+                    result(200, cameraInfoProvider())
+                }
+            }
+
+            "/api/status" -> {
+                if (requestMethod != "GET") {
+                    result(405, JSONObject().put("error", "Method not allowed"))
+                } else {
+                    result(
+                        200,
+                        JSONObject()
+                            .put("server", "running")
+                            .put("ip", localIpAddress())
+                            .put("port", PORT)
+                            .put("armed", motionArmed)
+                            .put("recording", recordingActive)
+                    )
+                }
+            }
+
+            "/api/recordings" -> {
+                if (requestMethod != "GET") {
+                    result(405, JSONObject().put("error", "Method not allowed"))
+                } else {
+                    val files = recordingsDir.listFiles()
+                        ?.filter {
+                            it.isFile &&
+                                it.extension.equals("mp4", true) &&
+                                it.length() > 0
+                        }
+                        ?.sortedByDescending { it.lastModified() }
+                        ?: emptyList()
+
+                    val array = JSONArray()
+
+                    files.forEach { file ->
+                        array.put(
+                            JSONObject()
+                                .put("name", file.name)
+                                .put("size", file.length())
+                                .put("modified", file.lastModified())
+                        )
+                    }
+
+                    result(
+                        200,
+                        JSONObject().put("recordings", array)
+                    )
+                }
+            }
+
+            "/api/camera/zoom",
+            "/api/camera/focus-mode",
+            "/api/camera/focus",
+            "/api/camera/night-mode" -> {
+                if (requestMethod != "POST") {
+                    result(405, JSONObject().put("error", "Method not allowed"))
+                } else {
+                    try {
+                        val success = when (requestPath) {
+                            "/api/camera/zoom" ->
+                                onSetZoom(input.optDouble("ratio", -1.0).toFloat())
+
+                            "/api/camera/focus-mode" ->
+                                onSetFocusMode(input.optBoolean("enabled", false))
+
+                            "/api/camera/night-mode" ->
+                                onSetNightMode(input.optBoolean("enabled", false))
+
+                            else ->
+                                onSetFocusProgress(input.optInt("progress", -1))
+                        }
+
+                        if (success) {
+                            result(200, cameraInfoProvider())
+                        } else {
+                            result(
+                                400,
+                                JSONObject().put(
+                                    "error",
+                                    "Camera control unavailable or rejected"
+                                )
+                            )
+                        }
+                    } catch (_: Exception) {
+                        result(
+                            400,
+                            JSONObject().put("error", "Invalid camera control request")
+                        )
+                    }
+                }
+            }
+
+            else -> result(
+                404,
+                JSONObject().put("error", "Not found")
+            )
+        }
+    }
+
+    /**
+     * Returns an exact MP4 recording only when the supplied remote session
+     * is still valid. The caller is responsible for sending it in chunks.
+     */
+    fun getRemoteRecording(
+        requestedName: String,
+        suppliedToken: String?
+    ): File? {
+        if (
+            suppliedToken.isNullOrBlank() ||
+            !sessions.containsKey(suppliedToken)
+        ) {
+            return null
+        }
+
+        return recordingsDir.listFiles()?.firstOrNull {
+            it.isFile &&
+                it.name == requestedName &&
+                it.extension.equals("mp4", true) &&
+                it.length() > 0
+        }
+    }
+
     private fun createSessionToken(): String {
         val bytes = ByteArray(32)
         secureRandom.nextBytes(bytes)
